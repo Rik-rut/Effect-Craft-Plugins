@@ -296,6 +296,33 @@ pub fn post_close_window(hwnd: isize) {
     }
 }
 
+/// Hardware-clips the native Win32 window to exact physical dimensions `(w, h)` starting at `(0, 0)`.
+/// Because the underlying OpenGL swapchain stays fixed-size, this eliminates BOTH resize flicker
+/// while typing AND any black unused background area below the card.
+pub fn set_window_clip_rect(hwnd: isize, phys_w: i32, phys_h: i32) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, SetWindowRgn};
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
+
+    if hwnd == 0 || phys_w <= 0 || phys_h <= 0 {
+        return;
+    }
+    unsafe {
+        let h = hwnd as HWND;
+        if IsWindow(h) == 0 {
+            return;
+        }
+        let rgn = CreateRectRgn(0, 0, phys_w, phys_h);
+        if rgn.is_null() {
+            return;
+        }
+        // Per MSDN: on success the OS owns `rgn`; only delete it on failure.
+        if SetWindowRgn(h, rgn, 1) == 0 {
+            let _ = DeleteObject(rgn as _);
+        }
+    }
+}
+
 /// Positions our topmost overlay window cleanly at `(phys_x, phys_y)` and transfers keyboard focus.
 pub fn position_and_focus_overlay(
     overlay_hwnd: isize,

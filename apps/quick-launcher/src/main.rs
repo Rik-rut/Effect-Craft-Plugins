@@ -22,7 +22,8 @@ use win_hook::{
     AppSignal, TrayMenuIds, TriggerEvent, acquire_single_instance_lock, clamp_popup_pos,
     find_window_by_title, force_hide_window, is_mouse_clicked_outside, is_run_at_startup_enabled,
     is_window_foreground, make_tray_icon_rgba, position_and_focus_overlay, preset_to_u8,
-    query_cursor_and_work_area, restore_foreground_window, set_run_at_startup, spawn_hotkey_thread,
+    query_cursor_and_work_area, restore_foreground_window, set_run_at_startup,
+    set_window_clip_rect, spawn_hotkey_thread,
 };
 
 const WINDOW_TITLE: &str = "EffectCraft Quick Launcher";
@@ -54,6 +55,7 @@ struct QuickLauncherApp {
     status_msg: String,
     run_at_startup: bool,
     last_card_size: egui::Vec2,
+    last_clip_phys: (i32, i32),
 }
 
 impl QuickLauncherApp {
@@ -133,6 +135,7 @@ impl QuickLauncherApp {
             status_msg: String::new(),
             run_at_startup: is_run_at_startup_enabled(),
             last_card_size: egui::Vec2::new(ui::COMPACT_WIDTH, ui::BAR_HEIGHT),
+            last_clip_phys: (0, 0),
         };
         app.refresh_catalog();
         app
@@ -199,6 +202,12 @@ impl QuickLauncherApp {
         );
 
         let hwnd = self.ensure_hwnd();
+        let init_clip = (
+            (self.last_card_size.x * ppp).ceil() as i32,
+            (self.last_card_size.y * ppp).ceil() as i32,
+        );
+        set_window_clip_rect(hwnd, init_clip.0, init_clip.1);
+        self.last_clip_phys = init_clip;
         ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
             phys_x as f32 / ppp,
             phys_y as f32 / ppp,
@@ -472,6 +481,15 @@ impl eframe::App for QuickLauncherApp {
         };
         let (actions, card_size) = render_overlay(ctx, &mut view);
         self.last_card_size = card_size;
+        let ppp = ctx.pixels_per_point().max(1.0);
+        let clip_phys = (
+            (card_size.x * ppp).ceil() as i32,
+            (card_size.y * ppp).ceil() as i32,
+        );
+        if clip_phys != self.last_clip_phys {
+            set_window_clip_rect(hwnd, clip_phys.0, clip_phys.1);
+            self.last_clip_phys = clip_phys;
+        }
         let chosen_item = matches.get(self.selected_idx).cloned().cloned();
         let all_matched: Vec<CatalogItem> = matches.into_iter().cloned().collect();
 
@@ -594,7 +612,6 @@ fn main() -> eframe::Result {
         .with_position([-32000.0, -32000.0])
         .with_inner_size([ui::CANVAS_WIDTH, ui::CANVAS_HEIGHT])
         .with_decorations(false)
-        .with_transparent(true)
         .with_always_on_top()
         .with_taskbar(false)
         .with_resizable(false)
