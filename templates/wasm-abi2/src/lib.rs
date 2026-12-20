@@ -161,8 +161,8 @@ mod tests {
     fn fallback_without_neighbours_preserves_transparent() {
         let mut cur = [[0.8, 0.8, 0.8, 1.0], [0.0, 0.0, 0.0, 0.0]];
         let empty = [[0.0; 4]; 2];
-        render_pixels_temporal(&mut cur, &empty, &empty, 0, 0.5, 0.5, 0.5);
-        assert!(cur[0][0] < 0.8, "opaque pixel should reflect preview modulation");
+        render_pixels_temporal(&mut cur, &empty, &empty, 0, 0.5, 0.5, 0.0);
+        assert!(cur[0][0] < 0.8, "opaque pixel should reflect preview modulation at t=0");
         assert_eq!(cur[1], [0.0, 0.0, 0.0, 0.0]);
     }
 }

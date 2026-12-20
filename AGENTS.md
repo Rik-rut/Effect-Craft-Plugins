@@ -152,7 +152,7 @@ For every render call, EffectCraft calls `ec_alloc(total)` once and writes littl
    - Fuel per frame = `50_000_000 + 20_000 * (width * height)` (3× for ABI 2).
    - WASM runs in the `wasmi` interpreter (not JIT). Avoid O(R²) 2D convolutions in a single pass — use separable 1D passes (H then V), prefix sums/box approximations, or bounded sample counts so 1080p/4K frames render quickly and never exhaust fuel.
    - Reuse scratch buffers in `thread_local!` `RefCell<Vec<...>>` if your effect needs a copy of the input frame (e.g. for spatial blurs/warps); do not reallocate every frame, and stay well under the 1 GiB memory cap.
-7. **Live Preview Defaults:** EffectCraft's Plug-in Library renders a 2-second, 12 fps Before/After preview on a built-in 320×180 sample frame using **default parameters**. Default parameters MUST produce a clear, immediate visual change (`changes: true` in `library.preview`) and render fast.
+7. **Live Preview Defaults:** EffectCraft's Plug-in Library renders a 2-second, 12 fps Before/After preview on a built-in 320×180 sample frame using **default parameters**. Default parameters MUST produce a clear, immediate visual change (`changes: true` in `library.preview`) and render fast. *(Note for ABI 2: `library.preview` calls `render()` with `flags == 0` [no neighbour frames], so ABI 2 effects should either produce a meaningful visual effect or graceful preview fallback when `flags == 0`.)*
 8. **Testable Rust Architecture:** Put all rendering math in a pure Rust function (`pub fn render_pixels(...)`) with unit tests (`#[cfg(test)] mod tests`) covering normal pixels, zero-alpha pixels, HDR values (>1.0), edge dimensions (1×1), and determinism. Keep `unsafe` strictly inside the tiny `ec_render` / `ec_render2` slice-borrowing wrapper.
 
 ---
@@ -247,7 +247,8 @@ Reference in local clone: `effectcraft/crates/engine/src/cmd/animation.rs` and `
 
 ### 7.1 Bundles (`bundles/<slug>/`)
 - `tools/build.ps1` flattens all `.wasm` crates in `bundles/<slug>/effects/*` and `.jsx` panels in `bundles/<slug>/panels/*.jsx` directly into `plugins/bundles/<slug>/`.
-- EffectCraft's `effect.plugins.install {"folder": "<path>"}` installs **only top-level** `.wasm` files (into `Plug-ins/`) and `.jsx` files (into `Scripts/ScriptUI Panels/`), skips hidden files and non-`.wasm`/`.jsx` files, refuses overwrites, and rolls back any `.wasm` that fails sandbox loading.
+- EffectCraft's `effect.plugins.install {"folder": "<path>"}` (available in the desktop app or via `--bridge 9877`; headless `effectcraft-cli` has no `Session.config`) installs **only top-level** `.wasm` files (into `Plug-ins/`) and `.jsx` files (into `Scripts/ScriptUI Panels/`), skips hidden files and non-`.wasm`/`.jsx` files, refuses overwrites, and rolls back any `.wasm` that fails sandbox loading.
+- Headless verification (`tools/test.ps1`) tests bundles with `cargo test`, `catalog-check.ps1`, `effect.plugins.load {"folder": "..."}`, and `effectcraft-cli script` for each bundled `.jsx` panel.
 
 ### 7.2 Publishing a WASM Effect to `storytold/effectcraft-plugins`
 Before tagging a GitHub Release and submitting a PR to `storytold/effectcraft-plugins`:

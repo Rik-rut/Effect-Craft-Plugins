@@ -157,15 +157,24 @@ foreach ($dir in (Get-SubDirectories (Join-Path $root "bundles"))) {
 
     $cfg = New-IsolatedConfigDir
     try {
+        # Note: in EffectCraft v0.27.x, headless effectcraft-cli has no Session.config for
+        # effect.plugins.install (which works in desktop / --bridge); verify folder loading via
+        # effect.plugins.load and each bundled panel via effectcraft-cli script.
         $res = Invoke-EffectCraftCommands -ConfigDir $cfg -Empty -Commands @(
-            @{ command = "effect.plugins.install"; params = @{ folder = $bundleDir } }
+            @{ command = "effect.plugins.load"; params = @{ folder = $bundleDir } }
         )
         $step = if ($res -is [System.Array]) { $res[0] } else { $res }
         $body = if ($step -and $step.PSObject.Properties['result']) { $step.result } else { $step }
         if ($body -and $body.PSObject.Properties['errors'] -and $body.errors.Count -gt 0) {
-            throw "Bundle install reported errors: $($body.errors | ConvertTo-Json -Compress)"
+            throw "Bundle folder load reported errors: $($body.errors | ConvertTo-Json -Compress)"
         }
-        Write-Host "  [effect.plugins.install folder] OK: $($dir.Name)" -ForegroundColor Green
+        Write-Host "  [effect.plugins.load folder] OK: $($dir.Name)" -ForegroundColor Green
+
+        foreach ($jsx in @(Get-ChildItem -Path $bundleDir -File | Where-Object { $_.Extension -in @(".jsx", ".js") })) {
+            $out = Invoke-EffectCraftScript -ScriptPath $jsx.FullName -ConfigDir $cfg
+            Write-Host "  [effectcraft-cli script] OK: $($jsx.Name)" -ForegroundColor Green
+            if ($out.Trim()) { Write-Host "    $($out.Trim())" }
+        }
     } finally {
         Remove-IsolatedConfigDir -Dir $cfg
     }
