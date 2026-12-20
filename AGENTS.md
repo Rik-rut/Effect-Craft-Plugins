@@ -19,7 +19,7 @@ This is the authoritative guide for AI agents creating, testing, and packaging p
 | **Clean-Room Policy** | Write 100% original code and presets from public documentation and EffectCraft's open contracts. **Never** copy Adobe code, `.ffx` presets, icons, assets, or trademarked product/feature names (describe features in plain original words). |
 | **Target Platform** | Desktop & CLI (`effectcraft` / `effectcraft-cli` v0.27.x). The browser/WASM web build of EffectCraft does **not** load `.wasm` effect plug-ins or external helpers. |
 | **Plugin `README.md`** | **Mandatory for every plugin.** Always create a `README.md` inside `<type>/<slug>/README.md` describing what the plugin does, its features, installation steps, usage/controls, and requirements. |
-| **Root `README.md`** | **Mandatory on every new plugin.** Always keep the root `README.md` simple and update its **Plugins** table whenever a plugin is added, renamed, or removed — including its name (linked to `<type>/<slug>/README.md`), type, short description, and a hyperlink to its main file. |
+| **Root `README.md`** | **Mandatory on every new plugin.** Always keep the root `README.md` simple and update its **Plugins** table whenever a plugin is added, renamed, or removed — including its name (linked to `<type>/<slug>/README.md`), type, short description, a hyperlink to its main file, and a hyperlink to its built installer/output in `plugins/`. |
 
 ---
 
@@ -320,6 +320,7 @@ Before marking any new plugin complete, you **MUST** verify both documentation f
    - Extension type (e.g., `WASM Effect`, `ScriptUI Panel`, `Script`, `Animation Preset`, `Bundle`, `Companion App`)
    - Short 1-sentence description
    - Hyperlink to its **main file** (`src/lib.rs`, `src/main.rs`, `<Name>.jsx`, `<Name>.ecpreset`, etc.)
+   - Hyperlink to its **installer / built output** (`plugins/apps/<slug>/<Name>-Setup.exe`, `plugins/effects/<crate>.wasm`, `plugins/panels/<Name>.jsx`, etc.)
 
 ### 9.2 Verification Commands
 Always run verification before claiming any plugin is complete:
