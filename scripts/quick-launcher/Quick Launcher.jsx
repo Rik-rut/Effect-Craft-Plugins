@@ -697,14 +697,10 @@
   // Auto-bind Ctrl+Space / Cmd+Space once installed in Scripts/ (even if no layer selected).
   ensureAutoHotkey(state);
 
-  // Do not open when there is no active comp or no selected layer.
   var startComp = activeComp();
-  if (!startComp || startComp.selectedLayers.length === 0) {
-    writeLn("Quick Launcher: select a layer first.");
-    return;
-  }
-
-  var loaded = buildCatalog(state);
+  var hasComp = !!startComp;
+  var hasLayer = !!(startComp && startComp.selectedLayers.length > 0);
+  var loaded = hasLayer ? buildCatalog(state) : { items: [], warning: "" };
   var catalog = loaded.items;
   var currentMatches = [];
   var selectedItem = null;
@@ -720,7 +716,9 @@
   win.spacing = 0;
   win.margins = [0, 0, 0, 0];
 
-  // Top bar: [🔍 | search input | camera | image | save | gear | accent]
+  // Top bar:
+  //   With layer selected: [🔍 | search input | camera | image | save | gear | accent]
+  //   Without layer:       [camera | image | save | gear | accent] + warning strip below
   var topBar = win.add("group", undefined, { name: "topBar" });
   topBar.orientation = "row";
   topBar.alignChildren = ["fill", "center"];
@@ -730,12 +728,13 @@
     var g = this.graphics;
     var sz = this.size;
     fillBox(g, 0, 0, sz.width, sz.height, [0.06, 0.06, 0.07, 1.0]);
-    strokeBox(g, 0, 0, sz.width, sz.height, [0.36, 0.36, 0.40, 1.0], 1);
+    strokeBox(g, 0, 0, sz.width, sz.height, [0.42, 0.42, 0.46, 1.0], 1);
   };
 
   var searchIcon = topBar.add("group");
   searchIcon.preferredSize = [30, 32];
   searchIcon.alignment = ["left", "center"];
+  searchIcon.visible = hasLayer;
   searchIcon.onDraw = function () {
     drawSearchIcon(this.graphics, this.size.width, this.size.height);
   };
@@ -743,11 +742,12 @@
   var search = topBar.add("edittext", undefined, "", { name: "search" });
   search.preferredSize = [220, 26];
   search.alignment = ["fill", "center"];
+  search.visible = hasLayer;
   search.helpTip = "Type an effect, preset, action, or alias (e.g. cc, gb, blur)";
 
   var copyBtn = topBar.add("button", undefined, "", { name: "copyFrame" });
   copyBtn.preferredSize = [32, 32];
-  copyBtn.alignment = ["right", "center"];
+  copyBtn.alignment = [hasLayer ? "right" : "left", "center"];
   copyBtn.helpTip = "Copy current frame to clipboard";
   copyBtn.onDraw = function () {
     drawCameraIcon(this.graphics, this.size.width, this.size.height);
@@ -755,7 +755,7 @@
 
   var pngBtn = topBar.add("button", undefined, "", { name: "savePng" });
   pngBtn.preferredSize = [32, 32];
-  pngBtn.alignment = ["right", "center"];
+  pngBtn.alignment = [hasLayer ? "right" : "left", "center"];
   pngBtn.helpTip = "Save current frame as PNG";
   pngBtn.onDraw = function () {
     drawImageIcon(this.graphics, this.size.width, this.size.height);
@@ -763,7 +763,7 @@
 
   var savePresetBtn = topBar.add("button", undefined, "", { name: "savePreset" });
   savePresetBtn.preferredSize = [32, 32];
-  savePresetBtn.alignment = ["right", "center"];
+  savePresetBtn.alignment = [hasLayer ? "right" : "left", "center"];
   savePresetBtn.helpTip = "Save selected properties/effects as .ecpreset";
   savePresetBtn.onDraw = function () {
     drawSaveIcon(this.graphics, this.size.width, this.size.height);
@@ -771,7 +771,7 @@
 
   var manageBtn = topBar.add("button", undefined, "", { name: "manage" });
   manageBtn.preferredSize = [32, 32];
-  manageBtn.alignment = ["right", "center"];
+  manageBtn.alignment = [hasLayer ? "right" : "left", "center"];
   manageBtn.helpTip = "Favorites, aliases, presets folder, and hotkey";
   manageBtn.onDraw = function () {
     drawGearIcon(this.graphics, this.size.width, this.size.height, manageOpen);
@@ -779,10 +779,10 @@
 
   var accentBtn = topBar.add("button", undefined, "", { name: "apply" });
   accentBtn.preferredSize = [34, 32];
-  accentBtn.alignment = ["right", "center"];
-  accentBtn.helpTip = "Apply top match (or close when search is empty)";
+  accentBtn.alignment = [hasLayer ? "right" : "left", "center"];
+  accentBtn.helpTip = hasLayer ? "Apply top match (or close when search is empty)" : "Close";
   accentBtn.onDraw = function () {
-    drawAccentIcon(this.graphics, this.size.width, this.size.height, hasQuery);
+    drawAccentIcon(this.graphics, this.size.width, this.size.height, hasLayer && hasQuery);
   };
 
   // Collapsible results container (HIDDEN until user starts typing!)
@@ -869,14 +869,21 @@
   hkDrop.selection = hkIdx >= 0 ? hkIdx : 0;
   var bindHkBtn = hkRow.add("button", undefined, "Bind Hotkey", { name: "bindHotkey" });
 
-  // Compact status bar (hidden unless an error/feedback message needs showing)
+  // Compact status / warning strip (used for "No layer is selected." and errors)
   var statusRow = win.add("group", undefined, { name: "statusRow" });
   statusRow.orientation = "row";
   statusRow.alignChildren = ["fill", "center"];
-  statusRow.margins = [8, 3, 8, 4];
+  statusRow.margins = [10, 6, 10, 6];
   statusRow.visible = false;
+  statusRow.onDraw = function () {
+    var g = this.graphics;
+    var sz = this.size;
+    fillBox(g, 0, 0, sz.width, sz.height, [0.30, 0.30, 0.31, 1.0]);
+    strokeBox(g, 0, 0, sz.width, sz.height, [0.52, 0.52, 0.55, 1.0], 1);
+  };
   var status = statusRow.add("statictext", undefined, "", { name: "status" });
   status.alignment = ["fill", "center"];
+  status.preferredSize = [hasLayer ? 380 : 150, 16];
 
   function setStatus(msg) {
     var text = String(msg || "");
@@ -999,7 +1006,11 @@
     managePanel.visible = manageOpen;
     win.layout.layout(true);
     if (manageOpen) {
-      setStatus("Settings open — type to search, click items to pin/alias.");
+      setStatus(hasLayer ? "Settings open — type to search, click items to pin/alias." : "Settings open — select a layer to apply effects.");
+    } else if (!hasComp) {
+      setStatus("No active composition.");
+    } else if (!hasLayer) {
+      setStatus("No layer is selected.");
     } else {
       setStatus("");
     }
@@ -1111,8 +1122,17 @@
     }
   };
 
-  if (loaded.warning) {
+  if (!hasComp) {
+    setStatus("No active composition.");
+  } else if (!hasLayer) {
+    setStatus("No layer is selected.");
+  } else if (loaded.warning) {
     setStatus(loaded.warning);
+  }
+
+  // Forward-compatible focus hint (honored once EffectCraft adds ScriptUI focus support).
+  if (hasLayer) {
+    try { search.active = true; } catch (e) {}
   }
 
   win.show();
