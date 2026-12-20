@@ -260,12 +260,13 @@ Reference implementation in this repository: `apps/quick-launcher/`.
 ### 7.1 When to Build a Standalone Companion App
 EffectCraft v0.27.x ScriptUI windows (`effectcraft/crates/ui-egui/src/panels/scriptui_view.rs`) always open centered, ignore `window.location`, lack `edittext.active` auto-focus, do not deliver arrow/`Enter`/`Esc` keyboard events, cannot dismiss on outside click, and cannot register global OS hotkeys. Choose a standalone companion app in `apps/<slug>/` whenever a plugin needs any of those capabilities or a single-file desktop installer.
 
-### 7.2 Structure & Two-Stage Build
+### 7.2 Structure, Lifecycle & Two-Stage Build
 Each companion app is its own standalone Rust workspace (`[workspace]` in `apps/<slug>/Cargo.toml`) producing two Windows GUI binaries (`#![windows_subsystem = "windows"]`):
-1. **Main App (`src/main.rs` → `<slug>.exe`):** Lightweight native tray + overlay UI (`eframe`/`glow` + `tray-icon` + `windows-sys`).
+1. **Main App (`src/main.rs` → `<slug>.exe`):** Lightweight native background overlay UI (`eframe`/`glow` + `windows-sys`) with **no system tray icon** and **no taskbar button**.
+   - **Auto-start & auto-close with EffectCraft (Recommended Lifecycle):** Install the binary into `%APPDATA%\EffectCraft\helpers\effectcraft-helper-<slug>.exe` and handle `--effectcraft-helper` by speaking EffectCraft's External Helper Protocol v1 (`hello` → `{"op":"hello","version":1,...}`, `describe` → `{"op":"effects","effects":[],"errors":[]}`, `ping` → `pong`, `shutdown`/stdin EOF → clean exit) on a background stdin thread started before OpenGL initializes. Have `bridge/<Name> Bridge.jsx` call `app.run("effect.helpers.scan", {})` at EffectCraft startup so EffectCraft automatically spawns the app on open and terminates it cleanly on exit (with zero background process when EffectCraft is closed). Also watch `effectcraft.exe` via Win32 `CreateToolhelp32Snapshot` as a secondary auto-exit guard for standalone runs.
 2. **Single-File Installer (`src/bin/setup.rs` → `<Name>-Setup.exe`):** Embeds the compiled `<slug>.exe` and `bridge/<Name> Bridge.jsx` via `include_bytes!`.
    - `tools/build.ps1` compiles the app binary first, then compiles the installer so the embedded bytes are always fresh, and stages `<slug>.exe`, `<Name>-Setup.exe`, and `<Name> Bridge.jsx` into `plugins/apps/<slug>/`.
-   - The installer copies the app to `%LOCALAPPDATA%\Programs\EffectCraft <Name>\`, installs the bridge script to `%APPDATA%\EffectCraft\Scripts\Startup\`, optionally sets `scripting.allowScriptsWriteFiles: true` in `%APPDATA%\EffectCraft\prefs.json`, creates a Start Menu shortcut + optional `HKCU\...\Run` auto-start + Add/Remove Programs `Uninstall` entry, and supports `--silent` and `--uninstall` CLI flags.
+   - The installer writes the helper binary to `%APPDATA%\EffectCraft\helpers\effectcraft-helper-<slug>.exe`, installs the bridge script to `%APPDATA%\EffectCraft\Scripts\Startup\`, optionally sets `scripting.allowScriptsWriteFiles: true` in `%APPDATA%\EffectCraft\prefs.json`, registers an Add/Remove Programs `Uninstall` entry, and supports `--silent` and `--uninstall` CLI flags.
 
 ### 7.3 Dual-Bridge Connection to EffectCraft
 Support both connection channels so the app works whether EffectCraft was launched normally or with `--control`:
@@ -275,8 +276,8 @@ Support both connection channels so the app works whether EffectCraft was launch
    - Wrap every project mutation inside the bridge in `app.beginUndoGroup(...)` / `try { ... } finally { app.endUndoGroup(); }`.
 
 ### 7.4 Windows Overlay (`eframe` + Win32) Mandatory Patterns & Pitfalls
-1. **Single-Instance Guard:** Acquire a Win32 named mutex (`CreateMutexW` with `Local\EffectCraft<Name>SingleInstance`) at startup and exit silently if already running so duplicate instances never fight over global hotkeys.
-2. **EffectCraft-Scoped Hotkeys:** Check the foreground window's executable name (`effectcraft.exe`) and only register/fire hotkeys while EffectCraft is focused so global shortcuts (e.g., `Ctrl+Space`) never hijack other applications.
+1. **Single-Instance Guard (with Helper Takeover):** Acquire a Win32 named mutex (`CreateMutexW` with `Local\EffectCraft<Name>SingleInstance`) at startup. When launched with `--effectcraft-helper`, close any earlier standalone instance (`PostMessageW(hwnd, WM_CLOSE, 0, 0)`) and wait briefly for the mutex so the EffectCraft-owned helper process always wins.
+2. **EffectCraft-Scoped Hotkeys (PID-Safe Self Check):** Check the foreground window's executable name (`effectcraft.exe`) and match self by `pid == std::process::id()` (never hardcode the `.exe` filename, since installed helpers are named `effectcraft-helper-<slug>.exe`) so global shortcuts like `Ctrl+Space` never hijack other applications.
 3. **Suppress `eframe` 0.31 Startup Black Bar:** `eframe` 0.31 unconditionally calls `window.set_visible(true)` after frame 0 even with `.with_visible(false)`. Start the viewport off-screen (`[-32000.0, -32000.0]`) and enforce `SetWindowPos(..., SWP_HIDEWINDOW)` across startup frames until explicitly shown.
 4. **Wake Hidden Windows Directly from Win32:** Hiding a window with `SW_HIDE` stops `WM_PAINT`, so `ctx.request_repaint()` alone will not wake `eframe`. Inside the Win32 hotkey/tray handler, immediately position and wake the window with `AllowSetForegroundWindow` + `ShowWindow(SW_SHOW)` + `SetForegroundWindow` + `InvalidateRect`, and remember the previous EffectCraft `HWND` so focus returns cleanly when the overlay hides.
 5. **Flicker-Free Dynamic Card Without Black Boxes:**
@@ -284,7 +285,7 @@ Support both connection channels so the app works whether EffectCraft was launch
    - Do **not** rely on `with_transparent(true)` on Windows `eframe`/`glow` — WGL renders transparent `[0, 0, 0, 0]` pixels as an opaque black rectangle.
    - **Correct pattern:** Allocate one fixed-size opaque OpenGL canvas large enough for the maximum expanded overlay, and call Win32 `SetWindowRgn(hwnd, CreateRectRgn(0, 0, phys_w, phys_h), 1)` whenever the visible card bounds change so the OS hardware-clips the window cleanly with zero flicker and zero black background.
 6. **Reliable Auto-Hide (Focus Loss + Click Outside):** Track `had_focus` via `GetForegroundWindow()` before closing on focus loss (preventing premature dismissal on the first frame), combine with Win32 `GetAsyncKeyState` outside-click checks, and restore focus to EffectCraft on close.
-7. **Verification & Live Launch Note:** `.\tools\test.ps1 -Name <slug>` builds the app + installer, runs `cargo test`, and validates `bridge/*.jsx` through `effectcraft-cli script`. Note that running `<Name>-Setup.exe --silent` inside an agent shell updates installed files cleanly, but any tray process it spawns terminates when the tool shell exits — remind the user to launch the installed app from the Start Menu if they want it running persistently in the tray.
+7. **Verification Note:** `.\tools\test.ps1 -Name <slug>` builds the app + installer, runs `cargo test`, and validates `bridge/*.jsx` through `effectcraft-cli script`. Verify the `--effectcraft-helper` stdin/stdout protocol handshake (`hello`, `describe`, `ping`, `shutdown`) directly against the built binary in tests as well.
 
 ---
 

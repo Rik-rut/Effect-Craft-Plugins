@@ -1,10 +1,10 @@
 use crate::state::HotkeyPreset;
+use serde_json::{Value, json};
+use std::io::{BufRead, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 use std::sync::mpsc::Sender;
-use std::time::Duration;
-use tray_icon::menu::{MenuEvent, MenuId};
-use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug)]
 pub struct WorkArea {
@@ -25,33 +25,46 @@ pub struct TriggerEvent {
 #[derive(Clone, Debug)]
 pub enum AppSignal {
     ShowAtCursor(TriggerEvent),
-    ShowFromTray { open_settings: bool },
     Quit,
 }
 
-pub struct TrayMenuIds {
-    pub show: MenuId,
-    pub settings: MenuId,
-    pub quit: MenuId,
-}
-
-/// Ensures only one `quick-launcher.exe` instance runs per Windows user session.
-/// Returns `false` if another instance is already active.
-pub fn acquire_single_instance_lock() -> bool {
-    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+/// Ensures only one Quick Launcher overlay instance runs per Windows user session.
+/// When `take_over` is true (spawned by EffectCraft as `--effectcraft-helper`), closes any
+/// earlier standalone instance cleanly and waits briefly for the mutex so the EffectCraft-owned
+/// process always wins.
+pub fn acquire_single_instance_lock(window_title: &str, take_over: bool) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
     use windows_sys::Win32::System::Threading::CreateMutexW;
 
     let name: Vec<u16> = "Local\\EffectCraftQuickLauncherSingleInstance\0"
         .encode_utf16()
         .collect();
-    unsafe {
-        let handle = CreateMutexW(std::ptr::null(), 1, name.as_ptr());
-        if handle.is_null() {
-            return true;
+
+    let attempts = if take_over { 16 } else { 1 };
+    for attempt in 0..attempts {
+        unsafe {
+            let handle = CreateMutexW(std::ptr::null(), 1, name.as_ptr());
+            if handle.is_null() {
+                return true;
+            }
+            if GetLastError() != ERROR_ALREADY_EXISTS {
+                // Intentionally leak `handle` for the lifetime of the process so the OS releases it on exit.
+                return true;
+            }
+            CloseHandle(handle);
         }
-        // Intentionally leak `handle` for the lifetime of the process so the OS releases it on exit.
-        GetLastError() != ERROR_ALREADY_EXISTS
+        if !take_over {
+            return false;
+        }
+        if attempt == 0 {
+            let existing = find_window_by_title(window_title);
+            if existing != 0 {
+                post_close_window(existing);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
+    false
 }
 
 /// Computes a top-left physical pixel position near `(cursor_x, cursor_y)` clamped inside `area`.
@@ -131,8 +144,47 @@ pub fn query_cursor_and_work_area() -> (i32, i32, WorkArea) {
     }
 }
 
-/// Returns the foreground window's lowercase executable filename (e.g. `"effectcraft.exe"`).
-fn foreground_process_info() -> Option<(isize, String)> {
+/// Fast native Win32 check (zero child processes) for whether `effectcraft.exe` is running.
+pub fn is_effectcraft_process_running() -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+            return true; // Fail open on transient OS error so we don't exit spuriously.
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+
+        let mut found = false;
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                let len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                if name.eq_ignore_ascii_case("effectcraft.exe") {
+                    found = true;
+                    break;
+                }
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+        found
+    }
+}
+
+/// Returns the foreground window's `(hwnd, pid, lowercase_exe_filename)`.
+fn foreground_process_info() -> Option<(isize, u32, String)> {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
         OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
@@ -166,7 +218,7 @@ fn foreground_process_info() -> Option<(isize, String)> {
             .next()
             .unwrap_or("")
             .to_ascii_lowercase();
-        Some((hwnd as isize, exe))
+        Some((hwnd as isize, pid, exe))
     }
 }
 
@@ -217,14 +269,14 @@ pub fn force_hide_window(hwnd: isize) {
     }
 }
 
-/// Wakes and activates a hidden `winit`/`eframe` window right inside `WM_HOTKEY` / tray click
+/// Wakes and activates a hidden `winit`/`eframe` window right inside `WM_HOTKEY`
 /// so Windows honors `SetForegroundWindow` immediately. Because the window is parked at
 /// `(-32000, -32000)` until `update()` snaps it to the cursor, this causes zero visible flash.
 pub fn wake_hidden_window(hwnd: isize) {
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AllowSetForegroundWindow, ASFW_ANY, BringWindowToTop, IsWindow, SW_SHOW,
+        ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, IsWindow, SW_SHOW,
         SetForegroundWindow, ShowWindow,
     };
     if hwnd == 0 {
@@ -371,15 +423,96 @@ pub fn position_and_focus_overlay(
     }
 }
 
-/// Spawns the background Win32 hotkey + tray wakeup thread.
-/// Dynamically registers the hotkey ONLY while `effectcraft.exe` (or our overlay) is foreground
-/// so `Ctrl+Space` never steals shortcuts from other Windows applications.
+/// Handles one JSON line from EffectCraft's External Helper Protocol v1.
+/// Returns `(optional_reply_line, should_exit)`.
+pub fn handle_helper_protocol_line(line: &str) -> (Option<String>, bool) {
+    let Ok(val) = serde_json::from_str::<Value>(line.trim()) else {
+        return (None, false);
+    };
+    let op = val.get("op").and_then(Value::as_str).unwrap_or("");
+    let reply = match op {
+        "hello" => Some(json!({
+            "op": "hello",
+            "version": 1,
+            "name": "Quick Launcher",
+            "helper_version": env!("CARGO_PKG_VERSION"),
+            "loads": []
+        })),
+        "describe" | "load" => Some(json!({
+            "op": "effects",
+            "effects": [],
+            "errors": []
+        })),
+        "ping" => Some(json!({ "op": "pong" })),
+        "shutdown" => return (None, true),
+        _ => None,
+    };
+    (reply.map(|v| format!("@ec-helper {v}\n")), false)
+}
+
+fn trigger_clean_exit(
+    tx: &Sender<AppSignal>,
+    overlay_hwnd: &Arc<AtomicIsize>,
+    shutdown: &Arc<AtomicBool>,
+) {
+    shutdown.store(true, Ordering::Relaxed);
+    let _ = tx.send(AppSignal::Quit);
+    let hwnd = overlay_hwnd.load(Ordering::Acquire);
+    if hwnd != 0 {
+        post_close_window(hwnd);
+    }
+    std::thread::sleep(Duration::from_millis(250));
+    std::process::exit(0);
+}
+
+/// Speaks EffectCraft's External Helper Protocol v1 over stdin/stdout so EffectCraft natively
+/// auto-launches Quick Launcher at startup and cleanly shuts it down when EffectCraft exits.
+pub fn spawn_helper_protocol_thread(
+    tx: Sender<AppSignal>,
+    overlay_hwnd: Arc<AtomicIsize>,
+    shutdown: Arc<AtomicBool>,
+) {
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        let mut stdout = std::io::stdout();
+        let mut reader = stdin.lock();
+        let mut line = String::new();
+
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => {
+                    // Stdin closed: EffectCraft exited (or crashed). Exit cleanly right away.
+                    trigger_clean_exit(&tx, &overlay_hwnd, &shutdown);
+                    return;
+                }
+                Ok(_) => {
+                    let (reply, should_exit) = handle_helper_protocol_line(&line);
+                    if let Some(msg) = reply {
+                        if stdout.write_all(msg.as_bytes()).is_err() || stdout.flush().is_err() {
+                            trigger_clean_exit(&tx, &overlay_hwnd, &shutdown);
+                            return;
+                        }
+                    }
+                    if should_exit {
+                        trigger_clean_exit(&tx, &overlay_hwnd, &shutdown);
+                        return;
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Spawns the background Win32 hotkey + EffectCraft lifecycle watcher thread.
+/// - Dynamically registers the hotkey ONLY while `effectcraft.exe` (or our overlay) is foreground
+///   so `Ctrl+Space` never steals shortcuts from other Windows applications.
+/// - Monitors `effectcraft.exe` and automatically exits Quick Launcher when EffectCraft closes.
 pub fn spawn_hotkey_thread(
     tx: Sender<AppSignal>,
     hotkey_slot: Arc<AtomicU8>,
     overlay_visible: Arc<AtomicBool>,
     overlay_hwnd: Arc<AtomicIsize>,
-    tray_ids: TrayMenuIds,
     shutdown: Arc<AtomicBool>,
     repaint_cb: Arc<dyn Fn() + Send + Sync>,
 ) {
@@ -390,16 +523,39 @@ pub fn spawn_hotkey_thread(
         use windows_sys::Win32::UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW, WM_HOTKEY};
 
         const HOTKEY_ID: i32 = 0x4543; // "EC"
+        let my_pid = std::process::id();
         let mut registered = false;
         let mut active_preset = hotkey_slot.load(Ordering::Relaxed);
         let mut last_ec_hwnd: isize = 0;
 
+        let started_at = Instant::now();
+        let mut last_ec_check = Instant::now() - Duration::from_secs(2);
+        let mut seen_ec = false;
+
         while !shutdown.load(Ordering::Relaxed) {
+            // Check every 1 second if EffectCraft is still running; exit automatically when it closes.
+            if last_ec_check.elapsed() >= Duration::from_secs(1) {
+                last_ec_check = Instant::now();
+                let ec_alive = is_effectcraft_process_running();
+                if ec_alive {
+                    seen_ec = true;
+                } else if seen_ec || started_at.elapsed() >= Duration::from_secs(3) {
+                    if registered {
+                        unsafe {
+                            UnregisterHotKey(std::ptr::null_mut(), HOTKEY_ID);
+                        }
+                    }
+                    repaint_cb();
+                    trigger_clean_exit(&tx, &overlay_hwnd, &shutdown);
+                    return;
+                }
+            }
+
             let want_preset = hotkey_slot.load(Ordering::Relaxed);
             let fg = foreground_process_info();
-            let is_ec = fg.as_ref().is_some_and(|(_, exe)| exe == "effectcraft.exe");
-            let is_self = fg.as_ref().is_some_and(|(_, exe)| exe == "quick-launcher.exe");
-            if let Some((hwnd, _)) = fg
+            let is_ec = fg.as_ref().is_some_and(|(_, _, exe)| exe == "effectcraft.exe");
+            let is_self = fg.as_ref().is_some_and(|(_, pid, _)| *pid == my_pid);
+            if let Some((hwnd, _, _)) = fg
                 && is_ec
             {
                 last_ec_hwnd = hwnd;
@@ -435,38 +591,6 @@ pub fn spawn_hotkey_thread(
                 }
             }
 
-            // Poll tray left-click even while the eframe window is hidden/asleep!
-            while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
-                if let TrayIconEvent::Click {
-                    button: MouseButton::Left,
-                    button_state: MouseButtonState::Up,
-                    ..
-                } = ev
-                {
-                    let _ = tx.send(AppSignal::ShowFromTray { open_settings: false });
-                    wake_hidden_window(overlay_hwnd.load(Ordering::Acquire));
-                    repaint_cb();
-                }
-            }
-
-            // Poll tray right-click menu items even while the eframe window is hidden/asleep!
-            while let Ok(ev) = MenuEvent::receiver().try_recv() {
-                if ev.id == tray_ids.show {
-                    let _ = tx.send(AppSignal::ShowFromTray { open_settings: false });
-                    wake_hidden_window(overlay_hwnd.load(Ordering::Acquire));
-                    repaint_cb();
-                } else if ev.id == tray_ids.settings {
-                    let _ = tx.send(AppSignal::ShowFromTray { open_settings: true });
-                    wake_hidden_window(overlay_hwnd.load(Ordering::Acquire));
-                    repaint_cb();
-                } else if ev.id == tray_ids.quit {
-                    let _ = tx.send(AppSignal::Quit);
-                    shutdown.store(true, Ordering::Relaxed);
-                    post_close_window(overlay_hwnd.load(Ordering::Acquire));
-                    repaint_cb();
-                }
-            }
-
             std::thread::sleep(Duration::from_millis(20));
         }
 
@@ -476,94 +600,6 @@ pub fn spawn_hotkey_thread(
             }
         }
     });
-}
-
-/// Generates a crisp 32x32 RGBA system tray icon (dark tile + cyan-blue triangle).
-pub fn make_tray_icon_rgba() -> (Vec<u8>, u32, u32) {
-    let size = 32usize;
-    let mut rgba = vec![0u8; size * size * 4];
-    for y in 0..size {
-        for x in 0..size {
-            let idx = (y * size + x) * 4;
-            let border = x <= 1 || y <= 1 || x >= size - 2 || y >= size - 2;
-            let fx = x as f32 + 0.5;
-            let fy = y as f32 + 0.5;
-            let in_tri = fx >= 10.0
-                && fx <= 25.0
-                && fy >= 16.0 - (25.0 - fx) * 0.55
-                && fy <= 16.0 + (25.0 - fx) * 0.55;
-            let (r, g, b, a) = if in_tri {
-                (52, 166, 245, 255)
-            } else if border {
-                (95, 98, 108, 255)
-            } else {
-                (20, 22, 26, 255)
-            };
-            rgba[idx] = r;
-            rgba[idx + 1] = g;
-            rgba[idx + 2] = b;
-            rgba[idx + 3] = a;
-        }
-    }
-    (rgba, size as u32, size as u32)
-}
-
-/// Checks or updates `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` for Quick Launcher.
-pub fn is_run_at_startup_enabled() -> bool {
-    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW};
-    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run\0".encode_utf16().collect();
-    let valname: Vec<u16> = "EffectCraftQuickLauncher\0".encode_utf16().collect();
-    unsafe {
-        let mut hkey = std::ptr::null_mut();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
-            return false;
-        }
-        let exists = RegQueryValueExW(
-            hkey,
-            valname.as_ptr(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        ) == 0;
-        RegCloseKey(hkey);
-        exists
-    }
-}
-
-pub fn set_run_at_startup(enable: bool, exe_path: &str) -> Result<(), String> {
-    use windows_sys::Win32::System::Registry::{
-        HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW, RegOpenKeyExW,
-        RegSetValueExW,
-    };
-    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run\0".encode_utf16().collect();
-    let valname: Vec<u16> = "EffectCraftQuickLauncher\0".encode_utf16().collect();
-    unsafe {
-        let mut hkey = std::ptr::null_mut();
-        let rc = RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_SET_VALUE, &mut hkey);
-        if rc != 0 {
-            return Err(format!("Could not open Windows Run registry key (code {rc})"));
-        }
-        let res = if enable {
-            let quoted = format!("\"{exe_path}\"\0");
-            let wide: Vec<u16> = quoted.encode_utf16().collect();
-            let bytes_len = (wide.len() * 2) as u32;
-            let s = RegSetValueExW(
-                hkey,
-                valname.as_ptr(),
-                0,
-                REG_SZ,
-                wide.as_ptr() as *const u8,
-                bytes_len,
-            );
-            if s == 0 { Ok(()) } else { Err(format!("RegSetValueExW failed ({s})")) }
-        } else {
-            let _ = RegDeleteValueW(hkey, valname.as_ptr());
-            Ok(())
-        };
-        RegCloseKey(hkey);
-        res
-    }
 }
 
 #[cfg(test)]
@@ -579,5 +615,31 @@ mod tests {
         let (x2, y2) = clamp_popup_pos(1915, 1035, 420, 260, area);
         assert!(x2 + 420 <= 1912);
         assert!(y2 + 260 <= 1032);
+    }
+
+    #[test]
+    fn helper_protocol_answers_hello_describe_ping_and_shutdown() {
+        let (hello, exit1) = handle_helper_protocol_line(r#"{"op":"hello","version":1,"frames":"C:\\tmp\\f"}"#);
+        assert!(!exit1);
+        let hello = hello.expect("hello reply");
+        assert!(hello.starts_with("@ec-helper "));
+        let v: Value = serde_json::from_str(hello.trim_start_matches("@ec-helper ").trim()).unwrap();
+        assert_eq!(v["op"], "hello");
+        assert_eq!(v["version"], 1);
+
+        let (desc, exit2) = handle_helper_protocol_line(r#"{"op":"describe"}"#);
+        assert!(!exit2);
+        let desc = desc.expect("describe reply");
+        let v2: Value = serde_json::from_str(desc.trim_start_matches("@ec-helper ").trim()).unwrap();
+        assert_eq!(v2["op"], "effects");
+        assert_eq!(v2["effects"].as_array().unwrap().len(), 0);
+
+        let (pong, exit3) = handle_helper_protocol_line(r#"{"op":"ping"}"#);
+        assert!(!exit3);
+        assert!(pong.unwrap().contains("\"pong\""));
+
+        let (shut, exit4) = handle_helper_protocol_line(r#"{"op":"shutdown"}"#);
+        assert!(shut.is_none());
+        assert!(exit4);
     }
 }

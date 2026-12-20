@@ -25,11 +25,11 @@ eframe = { version = "0.31", default-features = false, features = ["default_font
 rfd = "0.15"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tray-icon = "0.19"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Security",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_UI_Input_KeyboardAndMouse",

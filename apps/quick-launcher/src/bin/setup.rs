@@ -9,6 +9,7 @@ use std::process::Command;
 const APP_DISPLAY_NAME: &str = "EffectCraft Quick Launcher";
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const BRIDGE_FILENAME: &str = "Quick Launcher Bridge.jsx";
+const HELPER_EXE_NAME: &str = "effectcraft-helper-quick-launcher.exe";
 const BRIDGE_SOURCE: &str = include_str!("../../bridge/Quick Launcher Bridge.jsx");
 
 #[cfg(feature = "embed-payload")]
@@ -19,12 +20,10 @@ const APP_PAYLOAD: &[u8] = b"";
 
 #[derive(Clone, Debug)]
 struct InstallOptions {
-    install_dir: PathBuf,
+    uninstall_dir: PathBuf,
     ec_config_dir: PathBuf,
-    run_at_startup: bool,
-    create_start_menu: bool,
     enable_ec_scripting_net: bool,
-    launch_after: bool,
+    start_if_ec_open: bool,
 }
 
 impl Default for InstallOptions {
@@ -42,20 +41,20 @@ impl Default for InstallOptions {
             .unwrap_or_else(|| appdata.join("EffectCraft"));
 
         Self {
-            install_dir: local_app.join("Programs").join(APP_DISPLAY_NAME),
+            uninstall_dir: local_app.join("Programs").join(APP_DISPLAY_NAME),
             ec_config_dir: ec_cfg,
-            run_at_startup: true,
-            create_start_menu: true,
             enable_ec_scripting_net: true,
-            launch_after: true,
+            start_if_ec_open: true,
         }
     }
 }
 
 fn stop_running_launcher() {
-    let _ = Command::new("taskkill")
-        .args(["/IM", "quick-launcher.exe", "/F"])
-        .output();
+    for exe in ["quick-launcher.exe", HELPER_EXE_NAME] {
+        let _ = Command::new("taskkill")
+            .args(["/IM", exe, "/F"])
+            .output();
+    }
     std::thread::sleep(std::time::Duration::from_millis(200));
 }
 
@@ -128,7 +127,9 @@ fn set_reg_sz(subkey: &str, name: &str, value: &str) -> Result<(), String> {
 }
 
 fn delete_reg_value(subkey: &str, name: &str) {
-    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, KEY_SET_VALUE, RegCloseKey, RegDeleteValueW, RegOpenKeyExW};
+    use windows_sys::Win32::System::Registry::{
+        HKEY_CURRENT_USER, KEY_SET_VALUE, RegCloseKey, RegDeleteValueW, RegOpenKeyExW,
+    };
     let sk: Vec<u16> = format!("{subkey}\0").encode_utf16().collect();
     let vn: Vec<u16> = format!("{name}\0").encode_utf16().collect();
     unsafe {
@@ -160,29 +161,6 @@ fn start_menu_lnk_path() -> Option<PathBuf> {
     )
 }
 
-fn create_shortcut(lnk: &Path, target: &Path) -> Result<(), String> {
-    let escaped_lnk = lnk.to_string_lossy().replace('\'', "''");
-    let escaped_tgt = target.to_string_lossy().replace('\'', "''");
-    let work_dir = target
-        .parent()
-        .map(|p| p.to_string_lossy().replace('\'', "''"))
-        .unwrap_or_default();
-    let ps = format!(
-        "$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut('{escaped_lnk}'); $s.TargetPath = '{escaped_tgt}'; $s.WorkingDirectory = '{work_dir}'; $s.Description = '{APP_DISPLAY_NAME}'; $s.Save()"
-    );
-    let out = Command::new("powershell")
-        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
-        .output()
-        .map_err(|e| format!("Failed creating shortcut: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "Shortcut script failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        ));
-    }
-    Ok(())
-}
-
 fn perform_install(opts: &InstallOptions) -> Result<Vec<String>, String> {
     if APP_PAYLOAD.is_empty() {
         return Err("Installer was built without embedded payload (rebuild with --features embed-payload).".into());
@@ -190,23 +168,43 @@ fn perform_install(opts: &InstallOptions) -> Result<Vec<String>, String> {
     let mut notes = Vec::new();
     stop_running_launcher();
 
-    fs::create_dir_all(&opts.install_dir)
-        .map_err(|e| format!("Failed creating install directory: {e}"))?;
+    // 1. Install helper binary directly into %APPDATA%\EffectCraft\helpers\ so EffectCraft
+    //    auto-launches it on startup and shuts it down cleanly when EffectCraft closes.
+    let helpers_dir = opts.ec_config_dir.join("helpers");
+    fs::create_dir_all(&helpers_dir)
+        .map_err(|e| format!("Failed creating EffectCraft helpers folder: {e}"))?;
+    let helper_exe = helpers_dir.join(HELPER_EXE_NAME);
+    fs::write(&helper_exe, APP_PAYLOAD)
+        .map_err(|e| format!("Failed writing {HELPER_EXE_NAME}: {e}"))?;
+    notes.push(format!("Installed EffectCraft background helper at {}", helper_exe.display()));
 
-    let app_exe = opts.install_dir.join("quick-launcher.exe");
-    fs::write(&app_exe, APP_PAYLOAD)
-        .map_err(|e| format!("Failed writing quick-launcher.exe: {e}"))?;
-    notes.push(format!("Installed {}", app_exe.display()));
-
-    // Keep a copy of setup.exe inside install_dir so Add/Remove Programs can uninstall cleanly.
-    let uninstaller_exe = opts.install_dir.join("Uninstall-QuickLauncher.exe");
+    // 2. Keep uninstaller copy for Windows Add/Remove Programs.
+    fs::create_dir_all(&opts.uninstall_dir)
+        .map_err(|e| format!("Failed creating uninstaller directory: {e}"))?;
+    let uninstaller_exe = opts.uninstall_dir.join("Uninstall-QuickLauncher.exe");
     if let Ok(self_exe) = std::env::current_exe()
         && self_exe != uninstaller_exe
     {
         let _ = fs::copy(&self_exe, &uninstaller_exe);
     }
 
-    // Install Startup Bridge into %APPDATA%\EffectCraft\Scripts\Startup\
+    // 3. Clean up any legacy tray/startup artifacts from older Quick Launcher installs.
+    delete_reg_value("Software\\Microsoft\\Windows\\CurrentVersion\\Run", "EffectCraftQuickLauncher");
+    let legacy_exe = opts.uninstall_dir.join("quick-launcher.exe");
+    if legacy_exe.exists() {
+        let _ = fs::remove_file(&legacy_exe);
+    }
+    if let Some(lnk) = start_menu_lnk_path()
+        && lnk.exists()
+    {
+        let _ = fs::remove_file(&lnk);
+    }
+    let legacy_script = opts.ec_config_dir.join("Scripts").join("Quick Launcher.jsx");
+    if legacy_script.exists() {
+        let _ = fs::remove_file(&legacy_script);
+    }
+
+    // 4. Install Startup Bridge into %APPDATA%\EffectCraft\Scripts\Startup\
     let startup_dir = opts.ec_config_dir.join("Scripts").join("Startup");
     fs::create_dir_all(&startup_dir)
         .map_err(|e| format!("Failed creating EffectCraft Startup scripts folder: {e}"))?;
@@ -215,17 +213,11 @@ fn perform_install(opts: &InstallOptions) -> Result<Vec<String>, String> {
         .map_err(|e| format!("Failed writing Startup bridge script: {e}"))?;
     notes.push(format!("Installed Startup bridge at {}", bridge_path.display()));
 
-    // Remove legacy non-overlay Quick Launcher.jsx if present so there's no confusion.
-    let legacy_script = opts.ec_config_dir.join("Scripts").join("Quick Launcher.jsx");
-    if legacy_script.exists() {
-        let _ = fs::remove_file(&legacy_script);
-    }
-
+    let ec_running = is_effectcraft_running();
     if opts.enable_ec_scripting_net {
-        let ec_running = is_effectcraft_running();
         if ec_running {
             notes.push(
-                "EffectCraft is currently open: enable Settings > Scripting & Expressions > Allow Scripts to Write Files and Access Network, then restart EffectCraft.".into(),
+                "EffectCraft is currently open: ensure Settings > Scripting & Expressions > Allow Scripts to Write Files and Access Network is enabled, then restart EffectCraft once.".into(),
             );
         } else {
             match enable_allow_scripts_in_prefs(&opts.ec_config_dir) {
@@ -236,37 +228,23 @@ fn perform_install(opts: &InstallOptions) -> Result<Vec<String>, String> {
         }
     }
 
-    if opts.run_at_startup {
-        set_reg_sz(
-            "Software\\Microsoft\\Windows\\CurrentVersion\\Run",
-            "EffectCraftQuickLauncher",
-            &format!("\"{}\"", app_exe.display()),
-        )?;
-        notes.push("Configured automatic launch on Windows login.".into());
-    }
-
-    if opts.create_start_menu
-        && let Some(lnk) = start_menu_lnk_path()
-    {
-        let _ = create_shortcut(&lnk, &app_exe);
-        notes.push("Created Start Menu shortcut.".into());
-    }
-
-    // Register Windows Add/Remove Programs uninstaller.
+    // 5. Register Windows Add/Remove Programs uninstaller.
     let uninst_key = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\EffectCraftQuickLauncher";
     let _ = set_reg_sz(uninst_key, "DisplayName", APP_DISPLAY_NAME);
     let _ = set_reg_sz(uninst_key, "DisplayVersion", APP_VERSION);
     let _ = set_reg_sz(uninst_key, "Publisher", "Rik-rut");
-    let _ = set_reg_sz(uninst_key, "InstallLocation", &opts.install_dir.to_string_lossy());
+    let _ = set_reg_sz(uninst_key, "InstallLocation", &helpers_dir.to_string_lossy());
     let _ = set_reg_sz(
         uninst_key,
         "UninstallString",
         &format!("\"{}\" --uninstall", uninstaller_exe.display()),
     );
 
-    if opts.launch_after {
-        let _ = Command::new(&app_exe).spawn();
-        notes.push("Launched Quick Launcher into the system tray.".into());
+    if opts.start_if_ec_open && ec_running {
+        let _ = Command::new(&helper_exe).spawn();
+        notes.push("EffectCraft is open — started Quick Launcher silently for this session (it will auto-close when EffectCraft closes).".into());
+    } else {
+        notes.push("Ready! Quick Launcher will auto-start silently whenever you open EffectCraft and close automatically when EffectCraft exits.".into());
     }
 
     Ok(notes)
@@ -276,6 +254,12 @@ fn perform_uninstall(opts: &InstallOptions) -> Result<Vec<String>, String> {
     let mut notes = Vec::new();
     stop_running_launcher();
 
+    let helper_exe = opts.ec_config_dir.join("helpers").join(HELPER_EXE_NAME);
+    if helper_exe.exists() {
+        let _ = fs::remove_file(&helper_exe);
+        notes.push(format!("Removed {}", helper_exe.display()));
+    }
+
     let bridge_path = opts.ec_config_dir.join("Scripts").join("Startup").join(BRIDGE_FILENAME);
     if bridge_path.exists() {
         let _ = fs::remove_file(&bridge_path);
@@ -284,19 +268,19 @@ fn perform_uninstall(opts: &InstallOptions) -> Result<Vec<String>, String> {
 
     delete_reg_value("Software\\Microsoft\\Windows\\CurrentVersion\\Run", "EffectCraftQuickLauncher");
     delete_reg_tree("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\EffectCraftQuickLauncher");
-    notes.push("Removed startup and Add/Remove Programs entries.".into());
+    notes.push("Removed registry entries.".into());
 
     if let Some(lnk) = start_menu_lnk_path()
         && lnk.exists()
     {
         let _ = fs::remove_file(&lnk);
-        notes.push("Removed Start Menu shortcut.".into());
+        notes.push("Removed legacy Start Menu shortcut.".into());
     }
 
-    let app_exe = opts.install_dir.join("quick-launcher.exe");
-    if app_exe.exists() {
-        let _ = fs::remove_file(&app_exe);
-        notes.push(format!("Removed {}", app_exe.display()));
+    let legacy_exe = opts.uninstall_dir.join("quick-launcher.exe");
+    if legacy_exe.exists() {
+        let _ = fs::remove_file(&legacy_exe);
+        notes.push(format!("Removed {}", legacy_exe.display()));
     }
 
     Ok(notes)
@@ -325,16 +309,19 @@ impl eframe::App for SetupGui {
                     .color(egui::Color32::WHITE),
             );
             ui.label(
-                egui::RichText::new("Native cursor-positioned overlay launcher (Ctrl+Space) for EffectCraft.")
+                egui::RichText::new("Zero-tray background overlay launcher (Ctrl+Space) that auto-starts and closes with EffectCraft.")
                     .color(egui::Color32::from_rgb(172, 176, 188)),
             );
             ui.separator();
 
             if !self.finished {
                 ui.label(
-                    egui::RichText::new(format!("Install folder: {}", self.opts.install_dir.display()))
-                        .size(12.0)
-                        .color(egui::Color32::from_rgb(190, 194, 204)),
+                    egui::RichText::new(format!(
+                        "EffectCraft helper: {}",
+                        self.opts.ec_config_dir.join("helpers").join(HELPER_EXE_NAME).display()
+                    ))
+                    .size(12.0)
+                    .color(egui::Color32::from_rgb(190, 194, 204)),
                 );
                 ui.label(
                     egui::RichText::new(format!(
@@ -347,13 +334,14 @@ impl eframe::App for SetupGui {
 
                 if !self.uninstall_mode {
                     ui.add_space(4.0);
-                    ui.checkbox(&mut self.opts.run_at_startup, "Launch Quick Launcher automatically when Windows starts");
-                    ui.checkbox(&mut self.opts.create_start_menu, "Create Start Menu shortcut");
                     ui.checkbox(
                         &mut self.opts.enable_ec_scripting_net,
                         "Enable EffectCraft scripting network bridge permission in prefs.json",
                     );
-                    ui.checkbox(&mut self.opts.launch_after, "Launch Quick Launcher immediately after install");
+                    ui.checkbox(
+                        &mut self.opts.start_if_ec_open,
+                        "Start immediately if EffectCraft is already open",
+                    );
                 }
 
                 if let Some(err) = &self.error {
@@ -403,7 +391,7 @@ impl eframe::App for SetupGui {
                     if self.uninstall_mode {
                         "Uninstall complete."
                     } else {
-                        "Installation complete! Restart EffectCraft if it was already open, then press Ctrl+Space inside EffectCraft."
+                        "Installation complete! Open (or restart) EffectCraft and press Ctrl+Space."
                     },
                 );
                 ui.add_space(4.0);
@@ -452,7 +440,7 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(format!("{APP_DISPLAY_NAME} Setup"))
-            .with_inner_size([520.0, 330.0])
+            .with_inner_size([540.0, 290.0])
             .with_resizable(false),
         ..Default::default()
     };

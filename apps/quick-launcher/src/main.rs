@@ -15,15 +15,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
-use tray_icon::menu::{Menu, MenuItem};
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 use ui::{UiAction, UiViewState, desired_window_size, render_overlay};
 use win_hook::{
-    AppSignal, TrayMenuIds, TriggerEvent, acquire_single_instance_lock, clamp_popup_pos,
-    find_window_by_title, force_hide_window, is_mouse_clicked_outside, is_run_at_startup_enabled,
-    is_window_foreground, make_tray_icon_rgba, position_and_focus_overlay, preset_to_u8,
-    query_cursor_and_work_area, restore_foreground_window, set_run_at_startup,
-    set_window_clip_rect, spawn_hotkey_thread,
+    AppSignal, TriggerEvent, acquire_single_instance_lock, clamp_popup_pos, find_window_by_title,
+    force_hide_window, is_mouse_clicked_outside, is_window_foreground, position_and_focus_overlay,
+    preset_to_u8, restore_foreground_window, set_window_clip_rect, spawn_helper_protocol_thread,
+    spawn_hotkey_thread,
 };
 
 const WINDOW_TITLE: &str = "EffectCraft Quick Launcher";
@@ -34,7 +31,6 @@ struct QuickLauncherApp {
     overlay_visible: Arc<AtomicBool>,
     overlay_hwnd: Arc<AtomicIsize>,
     shutdown: Arc<AtomicBool>,
-    _tray: Option<TrayIcon>,
 
     cfg: AppConfig,
     catalog: Vec<CatalogItem>,
@@ -53,7 +49,6 @@ struct QuickLauncherApp {
     settings_open: bool,
     alias_draft: String,
     status_msg: String,
-    run_at_startup: bool,
     last_card_size: egui::Vec2,
     last_clip_phys: (i32, i32),
 }
@@ -76,37 +71,12 @@ impl QuickLauncherApp {
             overlay_hwnd.store(initial_hwnd, Ordering::Release);
         }
 
-        let menu = Menu::new();
-        let show_item = MenuItem::new("Show Quick Launcher", true, None);
-        let settings_item = MenuItem::new("Settings...", true, None);
-        let quit_item = MenuItem::new("Quit Quick Launcher", true, None);
-        let _ = menu.append(&show_item);
-        let _ = menu.append(&settings_item);
-        let _ = menu.append(&quit_item);
-
-        let tray_ids = TrayMenuIds {
-            show: show_item.id().clone(),
-            settings: settings_item.id().clone(),
-            quit: quit_item.id().clone(),
-        };
-
-        let (rgba, w, h) = make_tray_icon_rgba();
-        let tray = Icon::from_rgba(rgba, w, h).ok().and_then(|icon| {
-            TrayIconBuilder::new()
-                .with_menu(Box::new(menu))
-                .with_tooltip("EffectCraft Quick Launcher (Ctrl+Space)")
-                .with_icon(icon)
-                .build()
-                .ok()
-        });
-
         let egui_ctx = cc.egui_ctx.clone();
         spawn_hotkey_thread(
             tx,
             Arc::clone(&hotkey_slot),
             Arc::clone(&overlay_visible),
             Arc::clone(&overlay_hwnd),
-            tray_ids,
             Arc::clone(&shutdown),
             Arc::new(move || egui_ctx.request_repaint()),
         );
@@ -117,7 +87,6 @@ impl QuickLauncherApp {
             overlay_visible,
             overlay_hwnd,
             shutdown,
-            _tray: tray,
             cfg,
             catalog: Vec::new(),
             selection: EditorSelectionState::default(),
@@ -133,7 +102,6 @@ impl QuickLauncherApp {
             settings_open: false,
             alias_draft: String::new(),
             status_msg: String::new(),
-            run_at_startup: is_run_at_startup_enabled(),
             last_card_size: egui::Vec2::new(ui::COMPACT_WIDTH, ui::BAR_HEIGHT),
             last_clip_phys: (0, 0),
         };
@@ -377,23 +345,6 @@ impl QuickLauncherApp {
                         self.show_overlay(ctx, ev, false);
                     }
                 }
-                AppSignal::ShowFromTray { open_settings } => {
-                    if self.visible && !open_settings {
-                        self.hide_overlay(ctx, true);
-                    } else {
-                        let (cx, cy, area) = query_cursor_and_work_area();
-                        self.show_overlay(
-                            ctx,
-                            TriggerEvent {
-                                ec_hwnd: self.saved_ec_hwnd,
-                                cursor_x: cx,
-                                cursor_y: cy,
-                                work_area: area,
-                            },
-                            open_settings,
-                        );
-                    }
-                }
                 AppSignal::Quit => {
                     self.shutdown.store(true, Ordering::Relaxed);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -477,7 +428,6 @@ impl eframe::App for QuickLauncherApp {
             alias_draft: &mut self.alias_draft,
             status_msg: &self.status_msg,
             request_search_focus: req_focus,
-            run_at_startup: self.run_at_startup,
         };
         let (actions, card_size) = render_overlay(ctx, &mut view);
         self.last_card_size = card_size;
@@ -566,22 +516,6 @@ impl eframe::App for QuickLauncherApp {
                     let _ = self.cfg.save();
                     self.status_msg = format!("Hotkey set to {}.", preset.label());
                 }
-                UiAction::ToggleStartup(enable) => {
-                    let exe = std::env::current_exe()
-                        .map(|p| p.to_string_lossy().to_string())
-                        .unwrap_or_default();
-                    match set_run_at_startup(enable, &exe) {
-                        Ok(()) => {
-                            self.run_at_startup = enable;
-                            self.status_msg = if enable {
-                                "Enabled start with Windows.".into()
-                            } else {
-                                "Disabled start with Windows.".into()
-                            };
-                        }
-                        Err(e) => self.status_msg = e,
-                    }
-                }
                 UiAction::Reconnect => {
                     self.selection = query_selection_state();
                     self.refresh_catalog();
@@ -597,7 +531,8 @@ impl eframe::App for QuickLauncherApp {
 }
 
 fn main() -> eframe::Result {
-    if !acquire_single_instance_lock() {
+    let helper_mode = std::env::args().any(|a| a == "--effectcraft-helper");
+    if !acquire_single_instance_lock(WINDOW_TITLE, helper_mode) {
         return Ok(());
     }
 
@@ -606,6 +541,17 @@ fn main() -> eframe::Result {
     let overlay_visible = Arc::new(AtomicBool::new(false));
     let overlay_hwnd = Arc::new(AtomicIsize::new(0));
     let shutdown = Arc::new(AtomicBool::new(false));
+
+    // When spawned by EffectCraft via `effect.helpers.scan`, answer `hello` / `describe`
+    // immediately before OpenGL initializes so EffectCraft startup has zero delay, and exit
+    // cleanly as soon as EffectCraft closes (stdin EOF or `shutdown`).
+    if helper_mode {
+        spawn_helper_protocol_thread(
+            tx.clone(),
+            Arc::clone(&overlay_hwnd),
+            Arc::clone(&shutdown),
+        );
+    }
 
     let viewport = egui::ViewportBuilder::default()
         .with_title(WINDOW_TITLE)

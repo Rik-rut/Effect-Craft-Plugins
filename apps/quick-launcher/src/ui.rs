@@ -37,7 +37,6 @@ pub enum UiAction {
     PickPresetsFolder,
     ClearPresetsFolder,
     ChangeHotkey(HotkeyPreset),
-    ToggleStartup(bool),
     Reconnect,
 }
 
@@ -51,7 +50,6 @@ pub struct UiViewState<'a> {
     pub alias_draft: &'a mut String,
     pub status_msg: &'a str,
     pub request_search_focus: bool,
-    pub run_at_startup: bool,
 }
 
 /// Computes the exact logical window size for the current mode so the frameless popup fits tightly.
@@ -467,7 +465,7 @@ pub fn render_overlay(ctx: &egui::Context, view: &mut UiViewState<'_>) -> (Vec<U
                     );
                 });
 
-                // Hotkey & Launch at Startup
+                // Hotkey & lifecycle status
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("Hotkey:").size(12.0).color(TEXT_MUTED));
                     egui::ComboBox::from_id_salt("ql-hotkey-combo")
@@ -480,10 +478,11 @@ pub fn render_overlay(ctx: &egui::Context, view: &mut UiViewState<'_>) -> (Vec<U
                                 }
                             }
                         });
-                    let mut startup = view.run_at_startup;
-                    if ui.checkbox(&mut startup, "Start with Windows").changed() {
-                        actions.push(UiAction::ToggleStartup(startup));
-                    }
+                    ui.label(
+                        egui::RichText::new("Auto-runs with EffectCraft")
+                            .size(11.0)
+                            .color(TEXT_MUTED),
+                    );
                 });
 
                 // Summary of active aliases

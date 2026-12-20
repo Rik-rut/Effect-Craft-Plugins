@@ -154,4 +154,11 @@
   };
 
   app.scheduleTask("__qlBridgePoll()", 50, true);
+
+  // Auto-launch the background Quick Launcher overlay helper installed in
+  // %APPDATA%\EffectCraft\helpers\effectcraft-helper-quick-launcher.exe.
+  // EffectCraft owns its child process and closes it automatically on exit.
+  try {
+    app.run("effect.helpers.scan", {});
+  } catch (eScan) {}
 })();
