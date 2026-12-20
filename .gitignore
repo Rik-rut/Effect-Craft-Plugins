@@ -1,0 +1,21 @@
+# Local EffectCraft reference checkout (read-only reference, never part of this repo)
+/effectcraft/
+
+# Rust build outputs
+**/target/
+
+# Isolated CLI test config directories
+/.ec-test-config/
+/.tmp/
+
+# Staged final deliverables in plugins/ (rebuilt via tools/build.ps1; attached to GitHub Releases)
+/plugins/*
+!/plugins/README.md
+
+# OS and editor artifacts
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
