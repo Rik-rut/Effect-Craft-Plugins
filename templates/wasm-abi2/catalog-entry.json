@@ -1,0 +1,20 @@
+{
+  "id": "__ID__",
+  "name": "__NAME__",
+  "author": "__AUTHOR__",
+  "description": "__DESCRIPTION__",
+  "license": "MIT OR Apache-2.0",
+  "repo": "https://github.com/Rik-rut/effectcraft-plugins/tree/main/effects/__SLUG__",
+  "tags": ["time"],
+  "versions": [
+    {
+      "version": "0.1.0",
+      "api": 1,
+      "minApp": "0.27.0",
+      "url": "https://github.com/Rik-rut/effectcraft-plugins/releases/download/__SLUG__-v0.1.0/__CRATE_IDENT__.wasm",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "size": 1,
+      "effects": ["__ID__"]
+    }
+  ]
+}

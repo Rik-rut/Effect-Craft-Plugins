@@ -1,0 +1,31 @@
+{
+  "effectcraftAnimationPreset": 4,
+  "name": "__NAME__",
+  "properties": [
+    {
+      "path": "transform/opacity",
+      "value": { "t": "Scalar", "v": 0.0 },
+      "keys": [
+        {
+          "time": 0,
+          "value": { "t": "Scalar", "v": 0.0 },
+          "in_interp": "Bezier",
+          "out_interp": "Bezier",
+          "in_ease": [{ "speed": 0.0, "influence": 0.3333333333333333 }],
+          "out_ease": [{ "speed": 0.0, "influence": 0.3333333333333333 }]
+        },
+        {
+          "time": 127008000000,
+          "value": { "t": "Scalar", "v": 100.0 },
+          "in_interp": "Bezier",
+          "out_interp": "Bezier",
+          "in_ease": [{ "speed": 0.0, "influence": 0.3333333333333333 }],
+          "out_ease": [{ "speed": 0.0, "influence": 0.3333333333333333 }]
+        }
+      ],
+      "expression": null
+    }
+  ],
+  "effects": [],
+  "textAnimators": []
+}

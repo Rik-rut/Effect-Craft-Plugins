@@ -1,0 +1,4 @@
+# Pin an exact Rust version (e.g. "1.98.1") before tagging a Plug-in Library release.
+[toolchain]
+channel = "stable"
+targets = ["wasm32-unknown-unknown"]
