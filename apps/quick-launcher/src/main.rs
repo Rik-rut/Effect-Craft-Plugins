@@ -12,16 +12,17 @@ use eframe::egui;
 use serde_json::json;
 use state::AppConfig;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
-use tray_icon::menu::{Menu, MenuEvent, MenuItem};
-use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use tray_icon::menu::{Menu, MenuItem};
+use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 use ui::{UiAction, UiViewState, desired_window_size, render_overlay};
 use win_hook::{
-    AppSignal, TriggerEvent, WorkArea, clamp_popup_pos, find_window_by_title, force_focus_overlay,
-    force_hide_window, is_run_at_startup_enabled, make_tray_icon_rgba, preset_to_u8,
-    query_cursor_and_work_area, restore_foreground_window, set_run_at_startup, spawn_hotkey_thread,
+    AppSignal, TrayMenuIds, TriggerEvent, WorkArea, acquire_single_instance_lock, clamp_popup_pos,
+    find_window_by_title, force_hide_window, is_run_at_startup_enabled, make_tray_icon_rgba,
+    position_and_focus_overlay, preset_to_u8, query_cursor_and_work_area,
+    restore_foreground_window, set_run_at_startup, spawn_hotkey_thread,
 };
 
 const WINDOW_TITLE: &str = "EffectCraft Quick Launcher";
@@ -30,11 +31,9 @@ struct QuickLauncherApp {
     rx: Receiver<AppSignal>,
     hotkey_slot: Arc<AtomicU8>,
     overlay_visible: Arc<AtomicBool>,
+    overlay_hwnd: Arc<AtomicIsize>,
     shutdown: Arc<AtomicBool>,
     _tray: Option<TrayIcon>,
-    tray_show_id: tray_icon::menu::MenuId,
-    tray_settings_id: tray_icon::menu::MenuId,
-    tray_quit_id: tray_icon::menu::MenuId,
 
     cfg: AppConfig,
     catalog: Vec<CatalogItem>,
@@ -42,7 +41,6 @@ struct QuickLauncherApp {
 
     visible: bool,
     startup_hide_frames: u8,
-    self_hwnd: isize,
     shown_at: Instant,
     focus_frames_left: u8,
     saved_ec_hwnd: isize,
@@ -66,19 +64,16 @@ impl QuickLauncherApp {
         tx: mpsc::Sender<AppSignal>,
         hotkey_slot: Arc<AtomicU8>,
         overlay_visible: Arc<AtomicBool>,
+        overlay_hwnd: Arc<AtomicIsize>,
         shutdown: Arc<AtomicBool>,
     ) -> Self {
         let cfg = AppConfig::load();
         hotkey_slot.store(preset_to_u8(&cfg.hotkey), Ordering::Relaxed);
 
-        let egui_ctx = cc.egui_ctx.clone();
-        spawn_hotkey_thread(
-            tx,
-            Arc::clone(&hotkey_slot),
-            Arc::clone(&overlay_visible),
-            Arc::clone(&shutdown),
-            Arc::new(move || egui_ctx.request_repaint()),
-        );
+        let initial_hwnd = find_window_by_title(WINDOW_TITLE);
+        if initial_hwnd != 0 {
+            overlay_hwnd.store(initial_hwnd, Ordering::Release);
+        }
 
         let menu = Menu::new();
         let show_item = MenuItem::new("Show Quick Launcher", true, None);
@@ -87,6 +82,12 @@ impl QuickLauncherApp {
         let _ = menu.append(&show_item);
         let _ = menu.append(&settings_item);
         let _ = menu.append(&quit_item);
+
+        let tray_ids = TrayMenuIds {
+            show: show_item.id().clone(),
+            settings: settings_item.id().clone(),
+            quit: quit_item.id().clone(),
+        };
 
         let (rgba, w, h) = make_tray_icon_rgba();
         let tray = Icon::from_rgba(rgba, w, h).ok().and_then(|icon| {
@@ -98,21 +99,29 @@ impl QuickLauncherApp {
                 .ok()
         });
 
+        let egui_ctx = cc.egui_ctx.clone();
+        spawn_hotkey_thread(
+            tx,
+            Arc::clone(&hotkey_slot),
+            Arc::clone(&overlay_visible),
+            Arc::clone(&overlay_hwnd),
+            tray_ids,
+            Arc::clone(&shutdown),
+            Arc::new(move || egui_ctx.request_repaint()),
+        );
+
         let mut app = Self {
             rx,
             hotkey_slot,
             overlay_visible,
+            overlay_hwnd,
             shutdown,
             _tray: tray,
-            tray_show_id: show_item.id().clone(),
-            tray_settings_id: settings_item.id().clone(),
-            tray_quit_id: quit_item.id().clone(),
             cfg,
             catalog: Vec::new(),
             selection: EditorSelectionState::default(),
             visible: false,
             startup_hide_frames: 6,
-            self_hwnd: 0,
             shown_at: Instant::now(),
             focus_frames_left: 0,
             saved_ec_hwnd: 0,
@@ -129,6 +138,18 @@ impl QuickLauncherApp {
         };
         app.refresh_catalog();
         app
+    }
+
+    fn ensure_hwnd(&self) -> isize {
+        let cur = self.overlay_hwnd.load(Ordering::Acquire);
+        if cur != 0 {
+            return cur;
+        }
+        let found = find_window_by_title(WINDOW_TITLE);
+        if found != 0 {
+            self.overlay_hwnd.store(found, Ordering::Release);
+        }
+        found
     }
 
     fn refresh_catalog(&mut self) {
@@ -171,14 +192,17 @@ impl QuickLauncherApp {
         self.last_size = size;
 
         let ppp = ctx.pixels_per_point().max(1.0);
+        let phys_w = (size.x * ppp).round() as i32;
+        let phys_h = (size.y * ppp).round() as i32;
         let (phys_x, phys_y) = clamp_popup_pos(
             ev.cursor_x,
             ev.cursor_y,
-            (size.x * ppp).round() as i32,
-            (size.y * ppp).round() as i32,
+            phys_w,
+            phys_h,
             ev.work_area,
         );
 
+        let hwnd = self.ensure_hwnd();
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
         ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
             phys_x as f32 / ppp,
@@ -186,10 +210,7 @@ impl QuickLauncherApp {
         )));
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        if self.self_hwnd == 0 {
-            self.self_hwnd = find_window_by_title(WINDOW_TITLE);
-        }
-        force_focus_overlay(self.self_hwnd, ev.ec_hwnd);
+        position_and_focus_overlay(hwnd, ev.ec_hwnd, phys_x, phys_y, phys_w, phys_h);
 
         self.visible = true;
         self.startup_hide_frames = 0;
@@ -207,11 +228,9 @@ impl QuickLauncherApp {
         self.settings_open = false;
         self.query.clear();
         self.status_msg.clear();
+        let hwnd = self.ensure_hwnd();
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-        if self.self_hwnd == 0 {
-            self.self_hwnd = find_window_by_title(WINDOW_TITLE);
-        }
-        force_hide_window(self.self_hwnd);
+        force_hide_window(hwnd);
         if restore_focus && self.saved_ec_hwnd != 0 {
             restore_foreground_window(self.saved_ec_hwnd);
         }
@@ -352,64 +371,27 @@ impl QuickLauncherApp {
                         self.show_overlay(ctx, ev, false);
                     }
                 }
-            }
-        }
-
-        // Poll left-click on tray icon to toggle Quick Launcher cleanly
-        while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = ev
-            {
-                if self.visible {
-                    self.hide_overlay(ctx, true);
-                } else {
-                    let (cx, cy, area) = query_cursor_and_work_area();
-                    self.show_overlay(
-                        ctx,
-                        TriggerEvent {
-                            ec_hwnd: self.saved_ec_hwnd,
-                            cursor_x: cx,
-                            cursor_y: cy,
-                            work_area: area,
-                        },
-                        false,
-                    );
+                AppSignal::ShowFromTray { open_settings } => {
+                    if self.visible && !open_settings {
+                        self.hide_overlay(ctx, true);
+                    } else {
+                        let (cx, cy, area) = query_cursor_and_work_area();
+                        self.show_overlay(
+                            ctx,
+                            TriggerEvent {
+                                ec_hwnd: self.saved_ec_hwnd,
+                                cursor_x: cx,
+                                cursor_y: cy,
+                                work_area: area,
+                            },
+                            open_settings,
+                        );
+                    }
                 }
-            }
-        }
-
-        // Poll tray context menu events
-        while let Ok(ev) = MenuEvent::receiver().try_recv() {
-            if ev.id == self.tray_show_id {
-                let (cx, cy, area) = query_cursor_and_work_area();
-                self.show_overlay(
-                    ctx,
-                    TriggerEvent {
-                        ec_hwnd: self.saved_ec_hwnd,
-                        cursor_x: cx,
-                        cursor_y: cy,
-                        work_area: area,
-                    },
-                    false,
-                );
-            } else if ev.id == self.tray_settings_id {
-                let (cx, cy, area) = query_cursor_and_work_area();
-                self.show_overlay(
-                    ctx,
-                    TriggerEvent {
-                        ec_hwnd: self.saved_ec_hwnd,
-                        cursor_x: cx,
-                        cursor_y: cy,
-                        work_area: area,
-                    },
-                    true,
-                );
-            } else if ev.id == self.tray_quit_id {
-                self.shutdown.store(true, Ordering::Relaxed);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                AppSignal::Quit => {
+                    self.shutdown.store(true, Ordering::Relaxed);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
             }
         }
     }
@@ -417,10 +399,8 @@ impl QuickLauncherApp {
 
 impl eframe::App for QuickLauncherApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let _ = self.ensure_hwnd();
         self.poll_signals(ctx);
-
-        // Keep light periodic wakeup so tray menu clicks work promptly even while hidden.
-        ctx.request_repaint_after(Duration::from_millis(if self.visible { 16 } else { 100 }));
 
         if !self.visible {
             // eframe 0.31 calls window.set_visible(true) after painting the first frame even
@@ -428,20 +408,20 @@ impl eframe::App for QuickLauncherApp {
             // startup frames so the overlay never flashes or leaves a black bar on screen.
             if self.startup_hide_frames > 0 {
                 self.startup_hide_frames -= 1;
-                if self.self_hwnd == 0 {
-                    self.self_hwnd = find_window_by_title(WINDOW_TITLE);
-                }
+                let hwnd = self.ensure_hwnd();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                force_hide_window(self.self_hwnd);
+                force_hide_window(hwnd);
                 ctx.request_repaint_after(Duration::from_millis(20));
             }
             return;
         }
 
+        ctx.request_repaint_after(Duration::from_millis(16));
+
         // Click outside to auto-close (after short focus-handoff grace window).
         let focused = ctx.input(|i| i.viewport().focused);
         if !self.modal_dialog_open
-            && self.shown_at.elapsed() > Duration::from_millis(260)
+            && self.shown_at.elapsed() > Duration::from_millis(280)
             && focused == Some(false)
         {
             self.hide_overlay(ctx, false);
@@ -472,7 +452,6 @@ impl eframe::App for QuickLauncherApp {
             self.last_size = want_size;
             let ppp = ctx.pixels_per_point().max(1.0);
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(want_size));
-            // Re-clamp vertically if expansion would cross the bottom of the monitor.
             let (px, py) = clamp_popup_pos(
                 self.anchor_cursor.0,
                 self.anchor_cursor.1,
@@ -611,9 +590,14 @@ impl eframe::App for QuickLauncherApp {
 }
 
 fn main() -> eframe::Result {
+    if !acquire_single_instance_lock() {
+        return Ok(());
+    }
+
     let (tx, rx) = mpsc::channel::<AppSignal>();
     let hotkey_slot = Arc::new(AtomicU8::new(0));
     let overlay_visible = Arc::new(AtomicBool::new(false));
+    let overlay_hwnd = Arc::new(AtomicIsize::new(0));
     let shutdown = Arc::new(AtomicBool::new(false));
 
     let viewport = egui::ViewportBuilder::default()
@@ -641,6 +625,7 @@ fn main() -> eframe::Result {
                 tx,
                 hotkey_slot,
                 overlay_visible,
+                overlay_hwnd,
                 shutdown,
             )))
         }),

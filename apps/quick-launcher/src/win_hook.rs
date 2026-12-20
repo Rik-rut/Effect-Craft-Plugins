@@ -1,8 +1,10 @@
 use crate::state::HotkeyPreset;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::Duration;
+use tray_icon::menu::{MenuEvent, MenuId};
+use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
 
 #[derive(Clone, Copy, Debug)]
 pub struct WorkArea {
@@ -23,6 +25,33 @@ pub struct TriggerEvent {
 #[derive(Clone, Debug)]
 pub enum AppSignal {
     ShowAtCursor(TriggerEvent),
+    ShowFromTray { open_settings: bool },
+    Quit,
+}
+
+pub struct TrayMenuIds {
+    pub show: MenuId,
+    pub settings: MenuId,
+    pub quit: MenuId,
+}
+
+/// Ensures only one `quick-launcher.exe` instance runs per Windows user session.
+/// Returns `false` if another instance is already active.
+pub fn acquire_single_instance_lock() -> bool {
+    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+
+    let name: Vec<u16> = "Local\\EffectCraftQuickLauncherSingleInstance\0"
+        .encode_utf16()
+        .collect();
+    unsafe {
+        let handle = CreateMutexW(std::ptr::null(), 1, name.as_ptr());
+        if handle.is_null() {
+            return true;
+        }
+        // Intentionally leak `handle` for the lifetime of the process so the OS releases it on exit.
+        GetLastError() != ERROR_ALREADY_EXISTS
+    }
 }
 
 /// Computes a top-left physical pixel position near `(cursor_x, cursor_y)` clamped inside `area`.
@@ -34,7 +63,6 @@ pub fn clamp_popup_pos(
     area: WorkArea,
 ) -> (i32, i32) {
     let margin = 8;
-    // Offset slightly up-left so cursor sits right beside the search input cleanly.
     let desired_x = cursor_x - (popup_w / 3);
     let desired_y = cursor_y - 20;
 
@@ -157,33 +185,85 @@ pub fn restore_foreground_window(hwnd: isize) {
     }
 }
 
-/// Finds our own overlay window by its exact title and forces Win32 `SW_HIDE` or foreground focus.
+/// Finds our own overlay window by its exact title.
 pub fn find_window_by_title(title: &str) -> isize {
     use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
     let wide: Vec<u16> = format!("{title}\0").encode_utf16().collect();
     unsafe { FindWindowW(std::ptr::null(), wide.as_ptr()) as isize }
 }
 
+/// Parks the window off-screen and hides it so `eframe` never flashes a black bar.
 pub fn force_hide_window(hwnd: isize) {
     use windows_sys::Win32::Foundation::HWND;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindow, SW_HIDE, ShowWindow};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IsWindow, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+    };
     if hwnd == 0 {
         return;
     }
     unsafe {
         let h = hwnd as HWND;
         if IsWindow(h) != 0 {
-            ShowWindow(h, SW_HIDE);
+            let _ = SetWindowPos(
+                h,
+                std::ptr::null_mut(),
+                -32000,
+                -32000,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW,
+            );
         }
     }
 }
 
-pub fn force_focus_overlay(overlay_hwnd: isize, prev_fg_hwnd: isize) {
+/// Wakes a hidden `winit`/`eframe` window so Windows delivers `WM_PAINT` and `App::update()` runs.
+/// Because the window is parked at `(-32000, -32000)` until `update()` repositions it, waking it
+/// causes zero visible flash before the first real painted frame appears at the cursor.
+pub fn wake_hidden_window(hwnd: isize) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindow, SW_SHOWNOACTIVATE, ShowWindow};
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        let h = hwnd as HWND;
+        if IsWindow(h) != 0 {
+            ShowWindow(h, SW_SHOWNOACTIVATE);
+            InvalidateRect(h, std::ptr::null(), 0);
+        }
+    }
+}
+
+pub fn post_close_window(hwnd: isize) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindow, PostMessageW, WM_CLOSE};
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        let h = hwnd as HWND;
+        if IsWindow(h) != 0 {
+            let _ = PostMessageW(h, WM_CLOSE, 0, 0);
+        }
+    }
+}
+
+/// Positions our topmost overlay window cleanly at `(phys_x, phys_y)` and transfers keyboard focus.
+pub fn position_and_focus_overlay(
+    overlay_hwnd: isize,
+    prev_fg_hwnd: isize,
+    phys_x: i32,
+    phys_y: i32,
+    phys_w: i32,
+    phys_h: i32,
+) {
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, GetWindowThreadProcessId, IsWindow, SW_SHOW, SetForegroundWindow,
-        ShowWindow,
+        BringWindowToTop, GetWindowThreadProcessId, HWND_TOPMOST, IsWindow, SWP_SHOWWINDOW,
+        SetForegroundWindow, SetWindowPos,
     };
 
     if overlay_hwnd == 0 {
@@ -194,7 +274,15 @@ pub fn force_focus_overlay(overlay_hwnd: isize, prev_fg_hwnd: isize) {
         if IsWindow(h) == 0 {
             return;
         }
-        ShowWindow(h, SW_SHOW);
+        let _ = SetWindowPos(
+            h,
+            HWND_TOPMOST,
+            phys_x,
+            phys_y,
+            phys_w.max(100),
+            phys_h.max(36),
+            SWP_SHOWWINDOW,
+        );
         let cur_tid = GetCurrentThreadId();
         let fg_tid = if prev_fg_hwnd != 0 {
             GetWindowThreadProcessId(prev_fg_hwnd as HWND, std::ptr::null_mut())
@@ -210,13 +298,15 @@ pub fn force_focus_overlay(overlay_hwnd: isize, prev_fg_hwnd: isize) {
     }
 }
 
-/// Spawns the background Win32 hotkey thread.
+/// Spawns the background Win32 hotkey + tray wakeup thread.
 /// Dynamically registers the hotkey ONLY while `effectcraft.exe` (or our overlay) is foreground
 /// so `Ctrl+Space` never steals shortcuts from other Windows applications.
 pub fn spawn_hotkey_thread(
     tx: Sender<AppSignal>,
     hotkey_slot: Arc<AtomicU8>,
     overlay_visible: Arc<AtomicBool>,
+    overlay_hwnd: Arc<AtomicIsize>,
+    tray_ids: TrayMenuIds,
     shutdown: Arc<AtomicBool>,
     repaint_cb: Arc<dyn Fn() + Send + Sync>,
 ) {
@@ -266,8 +356,41 @@ pub fn spawn_hotkey_thread(
                             cursor_y: cy,
                             work_area: area,
                         }));
+                        wake_hidden_window(overlay_hwnd.load(Ordering::Acquire));
                         repaint_cb();
                     }
+                }
+            }
+
+            // Poll tray left-click even while the eframe window is hidden/asleep!
+            while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
+                if let TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } = ev
+                {
+                    let _ = tx.send(AppSignal::ShowFromTray { open_settings: false });
+                    wake_hidden_window(overlay_hwnd.load(Ordering::Acquire));
+                    repaint_cb();
+                }
+            }
+
+            // Poll tray right-click menu items even while the eframe window is hidden/asleep!
+            while let Ok(ev) = MenuEvent::receiver().try_recv() {
+                if ev.id == tray_ids.show {
+                    let _ = tx.send(AppSignal::ShowFromTray { open_settings: false });
+                    wake_hidden_window(overlay_hwnd.load(Ordering::Acquire));
+                    repaint_cb();
+                } else if ev.id == tray_ids.settings {
+                    let _ = tx.send(AppSignal::ShowFromTray { open_settings: true });
+                    wake_hidden_window(overlay_hwnd.load(Ordering::Acquire));
+                    repaint_cb();
+                } else if ev.id == tray_ids.quit {
+                    let _ = tx.send(AppSignal::Quit);
+                    shutdown.store(true, Ordering::Relaxed);
+                    post_close_window(overlay_hwnd.load(Ordering::Acquire));
+                    repaint_cb();
                 }
             }
 
@@ -290,7 +413,6 @@ pub fn make_tray_icon_rgba() -> (Vec<u8>, u32, u32) {
         for x in 0..size {
             let idx = (y * size + x) * 4;
             let border = x <= 1 || y <= 1 || x >= size - 2 || y >= size - 2;
-            // Signed triangle test for sleek right-pointing accent mark.
             let fx = x as f32 + 0.5;
             let fy = y as f32 + 0.5;
             let in_tri = fx >= 10.0
