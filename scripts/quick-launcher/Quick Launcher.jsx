@@ -1,9 +1,10 @@
-// Quick Launcher: lightweight searchable popup for effects, animation presets,
-// utility actions, favorites, custom aliases, preset saving, and quick frame export.
+// Quick Launcher: compact, dark searchable launcher bar for effects, animation
+// presets, favorites, aliases, preset saving, and quick frame export.
 //
-// Install: File ▸ Scripts ▸ Install Script File… (copies to Scripts/ so it appears
-// in File ▸ Scripts ▸ Quick Launcher.jsx and can be bound to a hotkey in
-// Edit ▸ Keyboard Shortcuts, e.g. Ctrl+Space / Cmd+Space).
+// Auto-hotkey: on first run once installed in Scripts/, automatically binds
+// Cmd+Space (Ctrl+Space on Windows/Linux, Cmd+Space on macOS) if unbound and
+// conflict-free. You can also change or rebind it inside the Gear (Manage) drawer
+// or in Edit ▸ Keyboard Shortcuts.
 //
 // Author: Rik-rut | License: MIT OR Apache-2.0
 // Settings: app.settings section "Quick Launcher", key "state" (JSON, version 1).
@@ -12,9 +13,10 @@
   var SCRIPT_NAME = "Quick Launcher.jsx";
   var SECTION = "Quick Launcher";
   var KEY = "state";
-  var MAX_RESULTS = 16;
+  var MAX_RESULTS = 10;
   var MAX_RECENT = 12;
   var MAX_ALIAS_LEN = 24;
+  var DEFAULT_HOTKEY = "Cmd+Space"; // Cmd = Ctrl on Windows/Linux, Cmd on macOS
   var HOTKEY_PRESETS = ["Cmd+Space", "Ctrl+Space", "Cmd+Alt+Space", "Ctrl+Alt+Space"];
 
   // ------------------------------------------------------------------ state
@@ -25,8 +27,9 @@
       favorites: [],
       aliases: {},
       userPresetsDir: "",
-      hotkey: "Cmd+Space",
+      hotkey: DEFAULT_HOTKEY,
       clickToRun: true,
+      autoBound: false,
       recent: []
     };
   }
@@ -66,6 +69,9 @@
     }
     if (typeof doc.clickToRun === "boolean") {
       st.clickToRun = doc.clickToRun;
+    }
+    if (typeof doc.autoBound === "boolean") {
+      st.autoBound = doc.autoBound;
     }
     if (doc.recent instanceof Array) {
       var seenRec = {};
@@ -148,6 +154,42 @@
     return { cleared: false, alias: alias, conflict: conflict };
   }
 
+  // ------------------------------------------------------------------ auto-bind hotkey
+
+  // Automatically binds Cmd+Space (Ctrl+Space on Windows/Linux) the first time
+  // the installed script runs, as long as it has no binding yet and the chord
+  // has no conflicts. Safe to call repeatedly; never clobbers user shortcuts.
+  function ensureAutoHotkey(st) {
+    if (st.autoBound) return;
+    try {
+      var mine = app.run("shortcuts.list", { query: SCRIPT_NAME });
+      if (!mine || !mine.commands || mine.commands.length === 0) {
+        // Script is not yet installed inside Scripts/ (cannot be shortcut-bound).
+        return;
+      }
+      var existing = mine.commands[0].keys;
+      if (existing instanceof Array && existing.length > 0) {
+        st.hotkey = String(existing[0]);
+        st.autoBound = true;
+        saveState(st);
+        return;
+      }
+      var check = app.run("shortcuts.list", { keys: DEFAULT_HOTKEY });
+      if (check && check.count === 0) {
+        app.run("shortcuts.set", {
+          command: "file.runScript",
+          params: { name: SCRIPT_NAME },
+          keys: DEFAULT_HOTKEY
+        });
+        st.hotkey = DEFAULT_HOTKEY;
+        st.autoBound = true;
+        saveState(st);
+      }
+    } catch (e) {
+      // Non-fatal: user can bind manually via Gear drawer or Edit > Keyboard Shortcuts.
+    }
+  }
+
   // ------------------------------------------------------------------ fuzzy search
 
   function acronymOf(text) {
@@ -159,19 +201,16 @@
     return out;
   }
 
-  // Returns -1 if no match, otherwise a higher-is-better integer score.
   function fuzzySubseqScore(query, text) {
-    var q = query;
-    var t = text;
     var qi = 0;
     var score = 0;
     var prevMatch = -2;
-    for (var ti = 0; ti < t.length && qi < q.length; ti++) {
-      if (t.charAt(ti) === q.charAt(qi)) {
+    for (var ti = 0; ti < text.length && qi < query.length; ti++) {
+      if (text.charAt(ti) === query.charAt(qi)) {
         var bonus = 10;
         if (ti === 0) bonus += 25;
         else {
-          var prev = t.charAt(ti - 1);
+          var prev = text.charAt(ti - 1);
           if (prev === " " || prev === "-" || prev === "_" || prev === "/" || prev === ":") bonus += 18;
         }
         if (ti === prevMatch + 1) bonus += 16;
@@ -180,22 +219,17 @@
         qi++;
       }
     }
-    if (qi < q.length) return -1;
-    // Slightly prefer tighter matches.
-    return Math.max(1, score - Math.floor((t.length - q.length) * 0.5));
+    if (qi < query.length) return -1;
+    return Math.max(1, score - Math.floor((text.length - query.length) * 0.5));
   }
 
   function scoreItem(item, query, st) {
     var q = String(query || "").toLowerCase().replace(/^\s+|\s+$/g, "");
+    if (!q) return -1;
     var alias = String(st.aliases[item.key] || "").toLowerCase();
     var fav = isFavorite(st, item.key);
     var recIdx = indexOfStr(st.recent, item.key);
     var boost = (fav ? 250 : 0) + (recIdx >= 0 ? (100 - recIdx * 5) : 0);
-
-    if (!q) {
-      var emptyBase = item.kind === "action" ? 40 : item.kind === "user" ? 30 : item.kind === "preset" ? 20 : 10;
-      return boost + emptyBase;
-    }
 
     var nameL = item.nameL;
     var catL = item.categoryL;
@@ -278,20 +312,14 @@
     return c instanceof CompItem ? c : null;
   }
 
-  function requireActiveComp(statusFn) {
+  function requireSelectedLayer(statusFn) {
     var c = activeComp();
     if (!c) {
-      statusFn("Open or select a composition first.");
+      statusFn("Open a composition first.");
       return null;
     }
-    return c;
-  }
-
-  function requireSelectedLayer(statusFn) {
-    var c = requireActiveComp(statusFn);
-    if (!c) return null;
     if (c.selectedLayers.length === 0) {
-      statusFn("Select at least one layer first.");
+      statusFn("Select a layer first.");
       return null;
     }
     return c;
@@ -305,7 +333,10 @@
   }
 
   function runCopyFrame(statusFn) {
-    if (!requireActiveComp(statusFn)) return false;
+    if (!activeComp()) {
+      statusFn("Open a composition first.");
+      return false;
+    }
     try {
       app.run("comp.copyFrame", {});
       return true;
@@ -316,8 +347,10 @@
   }
 
   function runSavePng(statusFn) {
-    var comp = requireActiveComp(statusFn);
-    if (!comp) return false;
+    if (!activeComp()) {
+      statusFn("Open a composition first.");
+      return false;
+    }
     var picked;
     try {
       picked = File.saveDialog("Save current frame as PNG", "*.png");
@@ -326,7 +359,6 @@
       return false;
     }
     if (!picked) {
-      statusFn("Save PNG cancelled.");
       return false;
     }
     var outPath = ensureExtension(picked.fsName || String(picked), ".png");
@@ -340,7 +372,7 @@
   }
 
   function runSavePreset(statusFn) {
-    if (!requireActiveComp(statusFn)) return false;
+    if (!requireSelectedLayer(statusFn)) return false;
     var picked;
     try {
       picked = File.saveDialog("Save selected properties/effects as preset", "*.ecpreset");
@@ -349,7 +381,6 @@
       return false;
     }
     if (!picked) {
-      statusFn("Save Preset cancelled.");
       return false;
     }
     var outPath = ensureExtension(picked.fsName || String(picked), ".ecpreset");
@@ -366,8 +397,9 @@
   function runEngineCommand(cmdId, params, undoName, needLayer, statusFn) {
     if (needLayer) {
       if (!requireSelectedLayer(statusFn)) return false;
-    } else if (cmdId.indexOf("layer.new") === 0 || cmdId.indexOf("comp.") === 0) {
-      if (!requireActiveComp(statusFn)) return false;
+    } else if (!activeComp()) {
+      statusFn("Open a composition first.");
+      return false;
     }
     app.beginUndoGroup(undoName);
     try {
@@ -382,10 +414,7 @@
   }
 
   function executeItem(item, st, statusFn) {
-    if (!item) {
-      statusFn("Select an item first.");
-      return false;
-    }
+    if (!item) return false;
     var ok = false;
     if (item.kind === "fx") {
       ok = runEngineCommand("effect.apply", { effect: item.target }, "Apply " + item.name, true, statusFn);
@@ -458,7 +487,40 @@
     var items = [];
     var warning = "";
 
-    // 1. Utility actions
+    try {
+      var fxList = app.run("effect.list", {});
+      if (fxList instanceof Array) {
+        for (var i = 0; i < fxList.length; i++) {
+          var fx = fxList[i];
+          if (fx && fx.id && fx.name) {
+            items.push(makeItem("fx:" + fx.id, "fx", fx.name, fx.category || "Effect", fx.id, fx.id));
+          }
+        }
+      }
+    } catch (e) {
+      warning = "Could not load effects: " + errMsg(e);
+    }
+
+    try {
+      var bpList = app.run("anim.builtinPresets", {});
+      if (bpList instanceof Array) {
+        for (var j = 0; j < bpList.length; j++) {
+          var bp = bpList[j];
+          if (bp && bp.id && bp.name) {
+            items.push(makeItem("bp:" + bp.id, "preset", bp.name, bp.category || "Preset", bp.id, bp.id));
+          }
+        }
+      }
+    } catch (e) {
+      // Optional on older builds.
+    }
+
+    if (st.userPresetsDir) {
+      var userScan = scanUserPresets(st.userPresetsDir);
+      for (var u = 0; u < userScan.items.length; u++) items.push(userScan.items[u]);
+      if (userScan.warning && !warning) warning = userScan.warning;
+    }
+
     items.push(makeItem("act:copyFrame", "action", "Copy Frame to Clipboard", "Export", "__copyFrame__", "copy frame clipboard snapshot"));
     items.push(makeItem("act:savePng", "action", "Save Frame as PNG", "Export", "__savePng__", "save export png image frame"));
     items.push(makeItem("act:savePreset", "action", "Save Selection as Preset", "Preset", "__savePreset__", "save ecpreset preset"));
@@ -476,99 +538,297 @@
     items.push(makeItem("act:splitLayer", "action", "Split Layer at CTI", "Edit", "__splitLayer__", "split cut"));
     items.push(makeItem("act:purge", "action", "Purge All Memory & Cache", "Memory", "__purge__", "purge cache clear"));
 
-    // 2. All effects (built-in + loaded WASM plug-ins)
-    try {
-      var fxList = app.run("effect.list", {});
-      if (fxList instanceof Array) {
-        for (var i = 0; i < fxList.length; i++) {
-          var fx = fxList[i];
-          if (fx && fx.id && fx.name) {
-            items.push(makeItem("fx:" + fx.id, "fx", fx.name, fx.category || "Effect", fx.id, fx.id));
-          }
-        }
-      }
-    } catch (e) {
-      warning = "Could not load effect list: " + errMsg(e);
-    }
-
-    // 3. Built-in animation presets
-    try {
-      var bpList = app.run("anim.builtinPresets", {});
-      if (bpList instanceof Array) {
-        for (var j = 0; j < bpList.length; j++) {
-          var bp = bpList[j];
-          if (bp && bp.id && bp.name) {
-            items.push(makeItem("bp:" + bp.id, "preset", bp.name, bp.category || "Preset", bp.id, bp.id));
-          }
-        }
-      }
-    } catch (e) {
-      // Optional if older build lacks anim.builtinPresets.
-    }
-
-    // 4. User .ecpreset files (optional)
-    if (st.userPresetsDir) {
-      var userScan = scanUserPresets(st.userPresetsDir);
-      for (var u = 0; u < userScan.items.length; u++) items.push(userScan.items[u]);
-      if (userScan.warning && !warning) warning = userScan.warning;
-    }
-
     return { items: items, warning: warning };
   }
 
   function formatRow(item, st) {
     var fav = isFavorite(st, item.key) ? "★ " : "";
     var alias = st.aliases[item.key] ? "[" + st.aliases[item.key] + "] " : "";
-    var tag = item.kind === "fx" ? "FX" : item.kind === "preset" ? "Preset" : item.kind === "user" ? "User" : "Action";
-    return fav + alias + item.name + "  ·  " + tag + (item.category ? " · " + item.category : "");
+    var suffix = item.kind === "fx" ? "" : item.kind === "preset" ? "  (Preset)" : item.kind === "user" ? "  (User)" : "  (Action)";
+    return fav + alias + item.name + suffix;
   }
 
-  // ------------------------------------------------------------------ UI
+  // ------------------------------------------------------------------ vector icons (onDraw)
+
+  function fillBox(g, x, y, w, h, color) {
+    var b = g.newBrush(g.BrushType.SOLID_COLOR, color);
+    g.newPath();
+    g.rectPath(x, y, w, h);
+    g.fillPath(b);
+  }
+
+  function strokeBox(g, x, y, w, h, color, width) {
+    var p = g.newPen(g.PenType.SOLID_COLOR, color, width || 1);
+    g.newPath();
+    g.rectPath(x, y, w, h);
+    g.strokePath(p);
+  }
+
+  function drawSearchIcon(g, w, h) {
+    fillBox(g, 0, 0, w, h, [0.06, 0.06, 0.07, 1.0]);
+    var cx = w * 0.44;
+    var cy = h * 0.44;
+    var r = 6.2;
+    var pen = g.newPen(g.PenType.SOLID_COLOR, [0.92, 0.92, 0.94, 1.0], 2.2);
+    g.newPath();
+    g.ellipsePath(cx - r, cy - r, r * 2, r * 2);
+    g.strokePath(pen);
+    g.newPath();
+    g.moveTo(cx + r * 0.68, cy + r * 0.68);
+    g.lineTo(w - 6, h - 6);
+    g.strokePath(pen);
+  }
+
+  function drawCameraIcon(g, w, h) {
+    fillBox(g, 0, 0, w, h, [0.06, 0.06, 0.07, 1.0]);
+    var col = [0.76, 0.76, 0.80, 1.0];
+    var bg = [0.06, 0.06, 0.07, 1.0];
+    // Body + top hump
+    fillBox(g, 7, 11, 18, 12, col);
+    fillBox(g, 12, 8, 8, 4, col);
+    // Lens cutout
+    var brush = g.newBrush(g.BrushType.SOLID_COLOR, bg);
+    g.newPath();
+    g.ellipsePath(12.5, 13.5, 7, 7);
+    g.fillPath(brush);
+    var dot = g.newBrush(g.BrushType.SOLID_COLOR, col);
+    g.newPath();
+    g.ellipsePath(14.5, 15.5, 3, 3);
+    g.fillPath(dot);
+  }
+
+  function drawImageIcon(g, w, h) {
+    fillBox(g, 0, 0, w, h, [0.06, 0.06, 0.07, 1.0]);
+    var col = [0.76, 0.76, 0.80, 1.0];
+    strokeBox(g, 7, 9, 18, 14, col, 1.6);
+    var b = g.newBrush(g.BrushType.SOLID_COLOR, col);
+    // Mountain peaks
+    g.newPath();
+    g.moveTo(9, 21);
+    g.lineTo(14, 14);
+    g.lineTo(18, 18);
+    g.lineTo(20.5, 15.5);
+    g.lineTo(23, 21);
+    g.closePath();
+    g.fillPath(b);
+    // Sun dot
+    g.newPath();
+    g.ellipsePath(17.5, 11.5, 2.8, 2.8);
+    g.fillPath(b);
+  }
+
+  function drawSaveIcon(g, w, h) {
+    fillBox(g, 0, 0, w, h, [0.06, 0.06, 0.07, 1.0]);
+    var col = [0.76, 0.76, 0.80, 1.0];
+    var pen = g.newPen(g.PenType.SOLID_COLOR, col, 2.0);
+    // Down arrow
+    g.newPath();
+    g.moveTo(16, 8);
+    g.lineTo(16, 17);
+    g.strokePath(pen);
+    g.newPath();
+    g.moveTo(11.5, 13.5);
+    g.lineTo(16, 18);
+    g.lineTo(20.5, 13.5);
+    g.strokePath(pen);
+    // Tray
+    g.newPath();
+    g.moveTo(8, 18);
+    g.lineTo(8, 22);
+    g.lineTo(24, 22);
+    g.lineTo(24, 18);
+    g.strokePath(pen);
+  }
+
+  function drawGearIcon(g, w, h, active) {
+    fillBox(g, 0, 0, w, h, active ? [0.16, 0.16, 0.19, 1.0] : [0.06, 0.06, 0.07, 1.0]);
+    var col = active ? [0.95, 0.95, 0.98, 1.0] : [0.76, 0.76, 0.80, 1.0];
+    var cx = w * 0.5;
+    var cy = h * 0.5;
+    var b = g.newBrush(g.BrushType.SOLID_COLOR, col);
+    // 8 teeth
+    var pen = g.newPen(g.PenType.SOLID_COLOR, col, 3.0);
+    for (var i = 0; i < 8; i++) {
+      var a = (i * Math.PI) / 4;
+      g.newPath();
+      g.moveTo(cx + Math.cos(a) * 4.5, cy + Math.sin(a) * 4.5);
+      g.lineTo(cx + Math.cos(a) * 8.0, cy + Math.sin(a) * 8.0);
+      g.strokePath(pen);
+    }
+    g.newPath();
+    g.ellipsePath(cx - 5.2, cy - 5.2, 10.4, 10.4);
+    g.fillPath(b);
+    var hole = g.newBrush(g.BrushType.SOLID_COLOR, active ? [0.16, 0.16, 0.19, 1.0] : [0.06, 0.06, 0.07, 1.0]);
+    g.newPath();
+    g.ellipsePath(cx - 2.6, cy - 2.6, 5.2, 5.2);
+    g.fillPath(hole);
+  }
+
+  function drawAccentIcon(g, w, h, hasQuery) {
+    // Sleek dark-tinted corner tile with crisp cyan-blue chevron/close mark.
+    fillBox(g, 0, 0, w, h, [0.09, 0.11, 0.14, 1.0]);
+    var blue = [0.20, 0.65, 0.96, 1.0];
+    if (hasQuery) {
+      // Crisp play/launch triangle (matches the reference accent icon feel)
+      var pen = g.newPen(g.PenType.SOLID_COLOR, blue, 2.0);
+      g.newPath();
+      g.moveTo(11, 9);
+      g.lineTo(23, 16);
+      g.lineTo(11, 23);
+      g.closePath();
+      g.strokePath(pen);
+    } else {
+      // Clean X to dismiss when search is empty
+      var xpen = g.newPen(g.PenType.SOLID_COLOR, blue, 2.0);
+      g.newPath();
+      g.moveTo(11, 11);
+      g.lineTo(21, 21);
+      g.strokePath(xpen);
+      g.newPath();
+      g.moveTo(21, 11);
+      g.lineTo(11, 21);
+      g.strokePath(xpen);
+    }
+  }
+
+  // ------------------------------------------------------------------ startup guards
 
   var state = loadState();
+  // Auto-bind Ctrl+Space / Cmd+Space once installed in Scripts/ (even if no layer selected).
+  ensureAutoHotkey(state);
+
+  // Do not open when there is no active comp or no selected layer.
+  var startComp = activeComp();
+  if (!startComp || startComp.selectedLayers.length === 0) {
+    writeLn("Quick Launcher: select a layer first.");
+    return;
+  }
+
   var loaded = buildCatalog(state);
   var catalog = loaded.items;
   var currentMatches = [];
   var selectedItem = null;
   var refreshing = false;
   var manageOpen = false;
+  var hasQuery = false;
 
-  var win = new Window("palette", "Quick Launcher", undefined, { resizeable: true });
+  // ------------------------------------------------------------------ compact UI
+
+  var win = new Window("palette", "Quick Launcher", undefined, { resizeable: false });
   win.orientation = "column";
   win.alignChildren = ["fill", "top"];
-  win.spacing = 6;
-  win.margins = [10, 10, 10, 10];
+  win.spacing = 0;
+  win.margins = [0, 0, 0, 0];
 
-  // Row 1: Search bar
-  var search = win.add("edittext", undefined, "", { name: "search" });
-  search.preferredSize = [460, 26];
-  search.helpTip = "Type effect, preset, action, or alias (e.g. cc, gb, copy frame)";
+  // Top bar: [🔍 | search input | camera | image | save | gear | accent]
+  var topBar = win.add("group", undefined, { name: "topBar" });
+  topBar.orientation = "row";
+  topBar.alignChildren = ["fill", "center"];
+  topBar.spacing = 0;
+  topBar.margins = [4, 4, 4, 4];
+  topBar.onDraw = function () {
+    var g = this.graphics;
+    var sz = this.size;
+    fillBox(g, 0, 0, sz.width, sz.height, [0.06, 0.06, 0.07, 1.0]);
+    strokeBox(g, 0, 0, sz.width, sz.height, [0.36, 0.36, 0.40, 1.0], 1);
+  };
 
-  // Row 2: Results list
-  var results = win.add("listbox", undefined, [], { name: "results" });
-  results.preferredSize = [460, 220];
-  results.helpTip = "Click an item to apply (or select to manage when Manage is open)";
+  var searchIcon = topBar.add("group");
+  searchIcon.preferredSize = [30, 32];
+  searchIcon.alignment = ["left", "center"];
+  searchIcon.onDraw = function () {
+    drawSearchIcon(this.graphics, this.size.width, this.size.height);
+  };
 
-  // Row 3: Compact quick toolbar
-  var bar = win.add("group");
-  bar.orientation = "row";
-  bar.alignChildren = ["left", "center"];
-  bar.spacing = 4;
+  var search = topBar.add("edittext", undefined, "", { name: "search" });
+  search.preferredSize = [220, 26];
+  search.alignment = ["fill", "center"];
+  search.helpTip = "Type an effect, preset, action, or alias (e.g. cc, gb, blur)";
 
-  var applyBtn = bar.add("button", undefined, "Apply", { name: "apply" });
-  var copyBtn = bar.add("button", undefined, "Copy Frame", { name: "copyFrame" });
-  var pngBtn = bar.add("button", undefined, "Save PNG", { name: "savePng" });
-  var savePresetBtn = bar.add("button", undefined, "Save Preset", { name: "savePreset" });
-  var manageBtn = bar.add("button", undefined, "Manage", { name: "manage" });
-  var closeBtn = bar.add("button", undefined, "Close", { name: "close" });
+  var copyBtn = topBar.add("button", undefined, "", { name: "copyFrame" });
+  copyBtn.preferredSize = [32, 32];
+  copyBtn.alignment = ["right", "center"];
+  copyBtn.helpTip = "Copy current frame to clipboard";
+  copyBtn.onDraw = function () {
+    drawCameraIcon(this.graphics, this.size.width, this.size.height);
+  };
 
-  // Collapsible management drawer (hidden by default)
-  var managePanel = win.add("panel", undefined, "Favorites, Aliases & Setup", { name: "managePanel" });
+  var pngBtn = topBar.add("button", undefined, "", { name: "savePng" });
+  pngBtn.preferredSize = [32, 32];
+  pngBtn.alignment = ["right", "center"];
+  pngBtn.helpTip = "Save current frame as PNG";
+  pngBtn.onDraw = function () {
+    drawImageIcon(this.graphics, this.size.width, this.size.height);
+  };
+
+  var savePresetBtn = topBar.add("button", undefined, "", { name: "savePreset" });
+  savePresetBtn.preferredSize = [32, 32];
+  savePresetBtn.alignment = ["right", "center"];
+  savePresetBtn.helpTip = "Save selected properties/effects as .ecpreset";
+  savePresetBtn.onDraw = function () {
+    drawSaveIcon(this.graphics, this.size.width, this.size.height);
+  };
+
+  var manageBtn = topBar.add("button", undefined, "", { name: "manage" });
+  manageBtn.preferredSize = [32, 32];
+  manageBtn.alignment = ["right", "center"];
+  manageBtn.helpTip = "Favorites, aliases, presets folder, and hotkey";
+  manageBtn.onDraw = function () {
+    drawGearIcon(this.graphics, this.size.width, this.size.height, manageOpen);
+  };
+
+  var accentBtn = topBar.add("button", undefined, "", { name: "apply" });
+  accentBtn.preferredSize = [34, 32];
+  accentBtn.alignment = ["right", "center"];
+  accentBtn.helpTip = "Apply top match (or close when search is empty)";
+  accentBtn.onDraw = function () {
+    drawAccentIcon(this.graphics, this.size.width, this.size.height, hasQuery);
+  };
+
+  // Collapsible results container (HIDDEN until user starts typing!)
+  var resultsPanel = win.add("group", undefined, { name: "resultsPanel" });
+  resultsPanel.orientation = "column";
+  resultsPanel.alignChildren = ["fill", "top"];
+  resultsPanel.spacing = 2;
+  resultsPanel.margins = [6, 4, 6, 6];
+  resultsPanel.visible = false;
+  resultsPanel.onDraw = function () {
+    var g = this.graphics;
+    var sz = this.size;
+    fillBox(g, 0, 0, sz.width, sz.height, [0.10, 0.10, 0.12, 1.0]);
+    strokeBox(g, 0, 0, sz.width, sz.height, [0.36, 0.36, 0.40, 1.0], 1);
+  };
+
+  var sectionHeader = resultsPanel.add("group");
+  sectionHeader.preferredSize = [400, 18];
+  sectionHeader.onDraw = function () {
+    var g = this.graphics;
+    var blue = g.newBrush(g.BrushType.SOLID_COLOR, [0.20, 0.65, 0.96, 1.0]);
+    g.newPath();
+    g.ellipsePath(4, 6, 6, 6);
+    g.fillPath(blue);
+    var labelPen = g.newPen(g.PenType.SOLID_COLOR, [0.62, 0.64, 0.68, 1.0], 1);
+    var label = currentMatches.length > 0 ? "Effects & Actions" : "No matches";
+    g.drawString(label, labelPen, 16, 2, g.font);
+  };
+
+  var results = resultsPanel.add("listbox", undefined, [], { name: "results" });
+  results.preferredSize = [400, 160];
+  results.helpTip = "Click to apply (or select to manage when Settings is open)";
+
+  // Collapsible Manage / Settings drawer (hidden by default)
+  var managePanel = win.add("group", undefined, { name: "managePanel" });
   managePanel.orientation = "column";
   managePanel.alignChildren = ["fill", "top"];
-  managePanel.spacing = 6;
-  managePanel.margins = [8, 12, 8, 8];
+  managePanel.spacing = 5;
+  managePanel.margins = [8, 8, 8, 8];
   managePanel.visible = false;
+  managePanel.onDraw = function () {
+    var g = this.graphics;
+    var sz = this.size;
+    fillBox(g, 0, 0, sz.width, sz.height, [0.11, 0.11, 0.13, 1.0]);
+    strokeBox(g, 0, 0, sz.width, sz.height, [0.36, 0.36, 0.40, 1.0], 1);
+  };
 
   var favRow = managePanel.add("group");
   favRow.orientation = "row";
@@ -584,7 +844,7 @@
   aliasRow.spacing = 4;
   aliasRow.add("statictext", undefined, "Alias:");
   var aliasInput = aliasRow.add("edittext", undefined, "", { name: "aliasInput" });
-  aliasInput.characters = 10;
+  aliasInput.characters = 8;
   aliasInput.helpTip = "Short keyword for the selected item (e.g. cc)";
   var setAliasBtn = aliasRow.add("button", undefined, "Set", { name: "setAlias" });
   var clearAliasBtn = aliasRow.add("button", undefined, "Clear", { name: "clearAlias" });
@@ -593,11 +853,11 @@
   presetRow.orientation = "row";
   presetRow.alignChildren = ["left", "center"];
   presetRow.spacing = 4;
-  presetRow.add("statictext", undefined, "User Presets:");
+  presetRow.add("statictext", undefined, "Presets:");
   var pickFolderBtn = presetRow.add("button", undefined, "Pick Folder", { name: "pickPresetsFolder" });
   var clearFolderBtn = presetRow.add("button", undefined, "Clear", { name: "clearPresetsFolder" });
   var folderLabel = presetRow.add("statictext", undefined, state.userPresetsDir || "(none)", { name: "presetsFolder" });
-  folderLabel.preferredSize = [180, 18];
+  folderLabel.preferredSize = [160, 18];
 
   var hkRow = managePanel.add("group");
   hkRow.orientation = "row";
@@ -609,12 +869,20 @@
   hkDrop.selection = hkIdx >= 0 ? hkIdx : 0;
   var bindHkBtn = hkRow.add("button", undefined, "Bind Hotkey", { name: "bindHotkey" });
 
-  // Status bar
-  var status = win.add("statictext", undefined, "", { name: "status" });
-  status.alignment = ["fill", "top"];
+  // Compact status bar (hidden unless an error/feedback message needs showing)
+  var statusRow = win.add("group", undefined, { name: "statusRow" });
+  statusRow.orientation = "row";
+  statusRow.alignChildren = ["fill", "center"];
+  statusRow.margins = [8, 3, 8, 4];
+  statusRow.visible = false;
+  var status = statusRow.add("statictext", undefined, "", { name: "status" });
+  status.alignment = ["fill", "center"];
 
   function setStatus(msg) {
-    status.text = String(msg || "");
+    var text = String(msg || "");
+    status.text = text;
+    statusRow.visible = text.length > 0;
+    win.layout.layout(true);
   }
 
   function syncManageControls() {
@@ -628,10 +896,25 @@
   }
 
   function refreshList(query) {
+    var q = String(query || "").replace(/^\s+|\s+$/g, "");
+    hasQuery = q.length > 0;
+
+    if (!hasQuery) {
+      currentMatches = [];
+      selectedItem = null;
+      refreshing = true;
+      results.removeAll();
+      refreshing = false;
+      resultsPanel.visible = false;
+      syncManageControls();
+      win.layout.layout(true);
+      return;
+    }
+
     var scored = [];
     for (var i = 0; i < catalog.length; i++) {
       var item = catalog[i];
-      var sc = scoreItem(item, query, state);
+      var sc = scoreItem(item, q, state);
       if (sc >= 0) scored.push({ item: item, score: sc });
     }
     scored.sort(function (a, b) {
@@ -651,20 +934,19 @@
     if (currentMatches.length > 0) {
       selectedItem = currentMatches[0];
       results.selection = 0;
+      results.visible = true;
+      resultsPanel.visible = true;
     } else {
       selectedItem = null;
+      results.visible = false;
+      resultsPanel.visible = true;
     }
     refreshing = false;
     syncManageControls();
-
-    if (currentMatches.length === 0) {
-      setStatus("No matches for \"" + query + "\".");
-    } else {
-      setStatus(currentMatches.length + " match(es) — " + catalog.length + " indexed.");
-    }
+    win.layout.layout(true);
   }
 
-  function runAndMaybeClose(item) {
+  function runAndClose(item) {
     if (executeItem(item, state, setStatus)) {
       win.close(1);
     }
@@ -686,14 +968,18 @@
     selectedItem = currentMatches[idx];
     syncManageControls();
     if (!manageOpen && state.clickToRun) {
-      runAndMaybeClose(selectedItem);
+      runAndClose(selectedItem);
     } else {
       setStatus("Selected: " + selectedItem.name);
     }
   };
 
-  applyBtn.onClick = function () {
-    runAndMaybeClose(selectedItem);
+  accentBtn.onClick = function () {
+    if (hasQuery && selectedItem) {
+      runAndClose(selectedItem);
+    } else {
+      win.close(2);
+    }
   };
 
   copyBtn.onClick = function () {
@@ -711,18 +997,17 @@
   manageBtn.onClick = function () {
     manageOpen = !manageOpen;
     managePanel.visible = manageOpen;
-    manageBtn.text = manageOpen ? "Hide Manage" : "Manage";
     win.layout.layout(true);
-    setStatus(manageOpen ? "Manage mode: click items to pin or alias." : "Launch mode ready.");
-  };
-
-  closeBtn.onClick = function () {
-    win.close(2);
+    if (manageOpen) {
+      setStatus("Settings open — type to search, click items to pin/alias.");
+    } else {
+      setStatus("");
+    }
   };
 
   pinBtn.onClick = function () {
     if (!selectedItem) {
-      setStatus("Select an item first.");
+      setStatus("Type and select an item first.");
       return;
     }
     var pinned = toggleFavorite(state, selectedItem.key);
@@ -744,12 +1029,12 @@
   clickToRunChk.onClick = function () {
     state.clickToRun = !!clickToRunChk.value;
     saveState(state);
-    setStatus(state.clickToRun ? "Single-click runs enabled." : "Use Apply button to run selected item.");
+    setStatus(state.clickToRun ? "Single-click runs enabled." : "Click blue arrow to run selected.");
   };
 
   setAliasBtn.onClick = function () {
     if (!selectedItem) {
-      setStatus("Select an item first.");
+      setStatus("Type and select an item first.");
       return;
     }
     var res = setAliasFor(state, selectedItem.key, aliasInput.text);
@@ -806,7 +1091,7 @@
   };
 
   bindHkBtn.onClick = function () {
-    var keys = hkDrop.selection ? hkDrop.selection.text : "Cmd+Space";
+    var keys = hkDrop.selection ? hkDrop.selection.text : DEFAULT_HOTKEY;
     try {
       var res = app.run("shortcuts.set", {
         command: "file.runScript",
@@ -814,6 +1099,7 @@
         keys: keys
       });
       state.hotkey = keys;
+      state.autoBound = true;
       saveState(state);
       var msg = "Bound " + keys + " to " + SCRIPT_NAME + ".";
       if (res && res.conflicts && res.conflicts.length > 0) {
@@ -825,11 +1111,8 @@
     }
   };
 
-  refreshList("");
   if (loaded.warning) {
     setStatus(loaded.warning);
-  } else {
-    setStatus(currentMatches.length + " shown · " + catalog.length + " indexed. Click to apply.");
   }
 
   win.show();

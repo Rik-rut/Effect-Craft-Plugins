@@ -1,6 +1,6 @@
 # Quick Launcher
 
-A lightweight, searchable popup launcher for EffectCraft that lets you find and apply effects, built-in presets, user `.ecpreset` files, and common utility actions — plus manage favorites, custom aliases (e.g., `cc` for your go-to color correction effect), save custom presets, and copy/export the current frame in one click.
+A compact, dark searchable launcher bar for EffectCraft that only expands results when you start typing — with custom vector icon buttons for quick frame copy, PNG export, preset saving, favorites/aliases settings, and one-click run/close.
 
 - **Type:** Script (`File ▸ Scripts ▸ Quick Launcher.jsx`)
 - **Author:** `Rik-rut`
@@ -9,45 +9,39 @@ A lightweight, searchable popup launcher for EffectCraft that lets you find and 
 
 ---
 
-## Install & Hotkey Setup
+## Install & Automatic Hotkey (`Ctrl+Space` / `Cmd+Space`)
 
-1. Build/stage and install locally (or copy `plugins/scripts/Quick Launcher.jsx` into `%APPDATA%\EffectCraft\Scripts\`):
-   ```powershell
-   .\tools\build.ps1 -Name quick-launcher
-   .\tools\install-local.ps1 -Name quick-launcher
-   ```
-2. Open **EffectCraft ▸ File ▸ Scripts ▸ Quick Launcher.jsx**.
-3. **Bind a shortcut** (`Ctrl+Space`, `Cmd+Space`, or `Cmd+Alt+Space` — all unbound by default):
-   - Either open **Edit ▸ Keyboard Shortcuts**, search for `Quick Launcher.jsx`, and assign your shortcut, **or**
-   - Click **Manage** inside Quick Launcher and click **Bind Hotkey**.
-   *(Note: `Cmd+Shift+Space` / `Ctrl+Shift+Space` is already used by EffectCraft's built-in **Quick Apply...**.)*
+```powershell
+.\tools\build.ps1 -Name quick-launcher
+.\tools\install-local.ps1 -Name quick-launcher -Force
+```
 
----
-
-## Features
-
-- **Smart fuzzy search** over:
-  - All built-in **and loaded WASM plug-in** effects (`effect.list`)
-  - Built-in animation presets (`anim.builtinPresets`)
-  - Your own `.ecpreset` files (optional folder picker in **Manage**)
-  - Utility actions: Copy Frame, Save PNG, Save Preset, New Null/Adjustment/Solid/Text/Shape, Pre-compose, Center Anchor, Center Layer, Fit to Comp, Reset Transform, Duplicate, Split Layer, Purge Cache
-- **Favorites & Custom Aliases:** Persisted in `app.settings` (`script_settings.json`, section `"Quick Launcher"`). Exact alias matches (e.g. `cc`) always rank #1; acronym matches (e.g. `gb` → Gaussian Blur) work automatically.
-- **One-Click Frame Export & Preset Saving:**
-  - **Copy Frame** copies the current comp frame directly to the clipboard (no extra permissions required).
-  - **Save PNG** exports the current comp frame via a save dialog.
-  - **Save Preset** saves selected properties/effects/text animators as an `.ecpreset` file.
-- **Collapsible Manage Drawer:** Keeps the default popup minimal. Toggle **Manage** to pin/unpin favorites, assign/clear aliases, toggle `Single-click runs`, choose your User Presets folder, or bind your hotkey.
-- **Instant Auto-Close:** Closes immediately after executing an action, and wraps project edits in clean undo groups.
+Run **File ▸ Scripts ▸ Quick Launcher.jsx** once:
+- It **automatically binds `Cmd+Space`** (`Ctrl+Space` on Windows/Linux, `⌘+Space` on macOS) if it has no shortcut assigned yet and `Cmd+Space` has no conflicts.
+- You only need to run it once — after that, pressing **`Ctrl+Space`** (or **`⌘+Space`**) launches it directly.
+- You can rebind it anytime via the **Gear** icon drawer or **Edit ▸ Keyboard Shortcuts**.
 
 ---
 
-## Permissions & EffectCraft v0.27.x Notes
+## UI & Behavior
 
-- **Disk access:** `Save PNG`, `Save Preset`, and scanning a custom **User Presets** folder require **Settings ▸ Scripting & Expressions ▸ Allow Scripts to Write Files and Access Network**. Everything else (effects, built-in presets, actions, favorites, aliases, and **Copy Frame**) works with no extra permission.
-- **Known EffectCraft v0.27.x ScriptUI limits:**
-  - Floating ScriptUI windows currently open at screen center (the host renderer does not yet honor `window.location` or expose mouse-cursor coordinates to scripts).
-  - ScriptUI does not yet expose auto-focus (`edittext.active`) or `Enter`/`Up`/`Down`/`Escape` key listeners, so click the search bar to type and click a result row (or **Apply**) to execute.
-  - If you want cursor-positioned keyboard-only launching for menus/commands/effects without favorites/aliases/export, EffectCraft's built-in **Quick Apply...** (`Ctrl+Shift+Space`) covers that natively.
+- **Compact single bar on open:** `[ 🔍 | search input | Camera | Image | Save | Gear | Blue Arrow/X ]`
+  - **Camera:** Copy current frame to clipboard (`comp.copyFrame` — no file-write permission needed)
+  - **Image:** Save current frame as PNG (`comp.saveFrameAs`)
+  - **Save:** Save selected properties/effects/text animators as `.ecpreset` (`anim.savePreset`)
+  - **Gear:** Toggle compact **Manage** drawer (pin favorites, assign aliases like `cc`, pick User Presets folder, toggle `Single-click runs`, rebind hotkey)
+  - **Blue Arrow / X:** Runs the top match when typing, or closes when empty
+- **Results appear only when typing:** Starts collapsed (`resultsPanel.visible = false`); typing reveals matching effects, built-in presets, user `.ecpreset` files, and utility actions ranked by exact alias → name → acronym → fuzzy subsequence (with favorites & recents boosted).
+- **Selected-layer guard:** Refuses to open if there is no active composition or no selected layer (still performs the one-time automatic `Ctrl+Space` binding first!).
+- **Auto-closes immediately** after executing an action.
+
+---
+
+## Permissions & Known EffectCraft v0.27.x Limits
+
+- **Disk access:** `Save PNG`, `Save Preset`, and scanning a custom **User Presets** folder require **Settings ▸ Scripting & Expressions ▸ Allow Scripts to Write Files and Access Network**. Everything else works with no extra permission.
+- **Cursor-position popup (EffectCraft v0.27.x host limit):** Floating ScriptUI windows are currently hardcoded to open centered in EffectCraft's host renderer (`effectcraft/crates/ui-egui/src/panels/scriptui_view.rs:693` uses `.default_pos(screen.center() - size / 2.0)`), and `effectcraft-script` exposes no mouse-cursor coordinate API to `.jsx` scripts. This cannot be overridden from inside a script plugin until EffectCraft adds pointer-positioned ScriptUI windows upstream.
+- **Keyboard auto-focus / arrow keys (EffectCraft v0.27.x host limit):** `scriptui_view.rs` does not yet handle `edittext.active = true`, `defaultElement`/`cancelElement`, or `Enter`/`Up`/`Down`/`Escape` inside ScriptUI windows, so click the search input to type and click a result (or the blue arrow button) to apply.
 
 ---
 
