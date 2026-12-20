@@ -1,6 +1,6 @@
 # EffectCraft Plugins
 
-A collection of open-source plugins and companion extensions for [EffectCraft](https://github.com/storytold/effectcraft) (v0.27.x) by [Rik-rut](https://github.com/Rik-rut).
+A collection of open-source plugins and companion extensions for [EffectCraft](https://github.com/storytold/effectcraft) (v0.27.x)
 
 Licensed under `MIT OR Apache-2.0`.
 
