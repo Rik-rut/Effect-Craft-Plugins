@@ -11,7 +11,7 @@
 param(
     [string]$Name = "",
 
-    [ValidateSet("all", "effects", "panels", "scripts", "presets", "bundles")]
+    [ValidateSet("all", "effects", "panels", "scripts", "presets", "bundles", "apps")]
     [string]$Type = "all",
 
     [switch]$Clean
@@ -176,6 +176,97 @@ foreach ($dir in (Get-SubDirectories (Join-Path $root "bundles"))) {
                 Sha256 = "-"
             })
         }
+    }
+}
+
+# 6. Native Companion Apps & Installers (apps/<slug>/)
+foreach ($dir in (Get-SubDirectories (Join-Path $root "apps"))) {
+    if (-not (Should-Include "apps" $dir.Name)) { continue }
+    $cargoToml = Join-Path $dir.FullName "Cargo.toml"
+    if (-not (Test-Path $cargoToml)) {
+        throw "Missing Cargo.toml in $($dir.FullName)"
+    }
+    $appOut = Join-Path $pluginsDir "apps\$($dir.Name)"
+    New-Item -ItemType Directory -Force -Path $appOut | Out-Null
+
+    Write-Host "Building native app: $($dir.Name) ($($dir.FullName))" -ForegroundColor Cyan
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        Push-Location $dir.FullName
+        & cargo build --release --bin $dir.Name
+        $code1 = $LASTEXITCODE
+    } finally {
+        Pop-Location
+        $ErrorActionPreference = $prev
+    }
+    if ($code1 -ne 0) {
+        throw "cargo build failed for app $($dir.Name) (exit $code1)"
+    }
+
+    $appExeSrc = Join-Path $dir.FullName "target\release\$($dir.Name).exe"
+    if (-not (Test-Path $appExeSrc)) {
+        throw "Expected native app binary not found: $appExeSrc"
+    }
+    $appExeDest = Join-Path $appOut "$($dir.Name).exe"
+    Copy-Item -Force -Path $appExeSrc -Destination $appExeDest
+    $builtItems.Add([pscustomobject]@{
+        Type   = "app"
+        Output = $appExeDest.Substring($root.Length + 1)
+        Bytes  = (Get-Item $appExeDest).Length
+        Sha256 = Get-FileSha256Lower -Path $appExeDest
+    })
+
+    # Stage optional bridge script(s)
+    $bridgeDir = Join-Path $dir.FullName "bridge"
+    if (Test-Path $bridgeDir) {
+        foreach ($f in @(Get-ChildItem -Path $bridgeDir -File | Where-Object { $_.Extension -in @(".jsx", ".js") })) {
+            $bDest = Join-Path $appOut $f.Name
+            Copy-Item -Force -Path $f.FullName -Destination $bDest
+            $builtItems.Add([pscustomobject]@{
+                Type   = "app-bridge"
+                Output = $bDest.Substring($root.Length + 1)
+                Bytes  = (Get-Item $bDest).Length
+                Sha256 = "-"
+            })
+        }
+    }
+
+    # Build embedded single-file installer if a `*-setup` binary is declared
+    $tomlText = Get-Content -Raw -Path $cargoToml
+    $setupBin = "$($dir.Name)-setup"
+    if ($tomlText -match [regex]::Escape("name = `"$setupBin`"")) {
+        Write-Host "Building embedded installer: $setupBin" -ForegroundColor Cyan
+        $oldPayload = $env:QL_PAYLOAD_EXE
+        $prev = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $env:QL_PAYLOAD_EXE = (Resolve-Path $appExeSrc).Path
+            Push-Location $dir.FullName
+            & cargo build --release --bin $setupBin --features embed-payload
+            $code2 = $LASTEXITCODE
+        } finally {
+            Pop-Location
+            if ($null -eq $oldPayload) {
+                Remove-Item Env:QL_PAYLOAD_EXE -ErrorAction SilentlyContinue
+            } else {
+                $env:QL_PAYLOAD_EXE = $oldPayload
+            }
+            $ErrorActionPreference = $prev
+        }
+        if ($code2 -ne 0) {
+            throw "cargo build failed for installer $setupBin (exit $code2)"
+        }
+        $setupSrc = Join-Path $dir.FullName "target\release\$setupBin.exe"
+        $pascalName = (($dir.Name -split '-') | ForEach-Object { $_.Substring(0,1).ToUpper() + $_.Substring(1) }) -join ''
+        $setupDest = Join-Path $appOut "$pascalName-Setup.exe"
+        Copy-Item -Force -Path $setupSrc -Destination $setupDest
+        $builtItems.Add([pscustomobject]@{
+            Type   = "installer"
+            Output = $setupDest.Substring($root.Length + 1)
+            Bytes  = (Get-Item $setupDest).Length
+            Sha256 = Get-FileSha256Lower -Path $setupDest
+        })
     }
 }
 

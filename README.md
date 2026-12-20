@@ -12,7 +12,7 @@ A collection of open-source plug-ins, ScriptUI panels, scripts, animation preset
 
 | Name | Type | Source | Output | Summary |
 |---|---|---|---|---|
-| **Quick Launcher** | Script (`.jsx`) | [scripts/quick-launcher/](scripts/quick-launcher/) | `plugins/scripts/Quick Launcher.jsx` | Hotkey-bindable searchable popup for effects, presets, favorites, custom aliases, preset saving, and quick frame export. |
+| **Quick Launcher** | Companion App & Installer (`.exe`) | [apps/quick-launcher/](apps/quick-launcher/) | `plugins/apps/quick-launcher/QuickLauncher-Setup.exe` | Native Windows cursor-positioned overlay launcher (`Ctrl+Space` scoped to EffectCraft) with instant keyboard search, arrow/Enter navigation, click-outside close, favorites, aliases, preset saving, and quick frame export. |
 
 ---
 

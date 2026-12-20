@@ -12,7 +12,7 @@
 param(
     [string]$Name = "",
 
-    [ValidateSet("all", "effects", "panels", "scripts", "presets", "bundles")]
+    [ValidateSet("all", "effects", "panels", "scripts", "presets", "bundles", "apps")]
     [string]$Type = "all",
 
     [switch]$SkipBuild
@@ -177,6 +177,31 @@ foreach ($dir in (Get-SubDirectories (Join-Path $root "bundles"))) {
         }
     } finally {
         Remove-IsolatedConfigDir -Dir $cfg
+    }
+    $tested++
+}
+
+# 6. Native Companion Apps & Installers (apps/<slug>/)
+foreach ($dir in (Get-SubDirectories (Join-Path $root "apps"))) {
+    if (-not (Should-Include "apps" $dir.Name)) { continue }
+    Write-Host "== Testing native companion app: $($dir.Name)" -ForegroundColor Cyan
+    Test-RustCrateUnits -CrateDir $dir.FullName
+
+    $appOut = Join-Path $pluginsDir "apps\$($dir.Name)"
+    $bridgeDir = Join-Path $dir.FullName "bridge"
+    if (Test-Path $bridgeDir) {
+        foreach ($f in @(Get-ChildItem -Path $bridgeDir -File | Where-Object { $_.Extension -in @(".jsx", ".js") })) {
+            $staged = Join-Path $appOut $f.Name
+            if (-not (Test-Path $staged)) { throw "Missing staged bridge script: $staged" }
+            $cfg = New-IsolatedConfigDir
+            try {
+                $out = Invoke-EffectCraftScript -ScriptPath $staged -ConfigDir $cfg
+                Write-Host "  [effectcraft-cli script bridge] OK: $($f.Name)" -ForegroundColor Green
+                if ($out.Trim()) { Write-Host "    $($out.Trim())" }
+            } finally {
+                Remove-IsolatedConfigDir -Dir $cfg
+            }
+        }
     }
     $tested++
 }

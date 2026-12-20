@@ -37,6 +37,7 @@ Plugin **source code** lives in type-organized root folders; **final deliverable
 ├── scripts/<slug>/          # One-shot / Startup / Shutdown scripts (<Display Name>.jsx + README.md)
 ├── presets/<slug>/          # Animation presets (<Display Name>.ecpreset + README.md)
 ├── bundles/<slug>/          # Multi-part bundle: effects/<crate>/ + panels/<Name>.jsx + README.md
+├── apps/<slug>/             # Native desktop companion overlay apps + installers (e.g. Quick Launcher)
 ├── helpers/                 # Reserved for future API 2 native external effect helpers
 ├── templates/               # Copy-ready starter templates (used by tools/new-plugin.ps1)
 ├── tools/                   # Windows PowerShell 5.1+ scripts (scaffold, build, test, catalog-check, install)
