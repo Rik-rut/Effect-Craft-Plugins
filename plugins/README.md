@@ -11,7 +11,8 @@ plugins/
 ├── panels/            # *.jsx        — Dockable ScriptUI panels
 ├── scripts/           # *.jsx        — One-shot / Startup / Shutdown scripts
 ├── presets/           # *.ecpreset   — Animation presets (format 4 JSON)
-└── bundles/<slug>/    # Flat folder containing *.wasm + *.jsx for one-step bundle install
+├── bundles/<slug>/    # Flat folder containing *.wasm + *.jsx for one-step bundle install
+└── apps/<slug>/       # Standalone companion app binaries, installer (*-Setup.exe), and bridge script
 ```
 
 ## EffectCraft Install Paths

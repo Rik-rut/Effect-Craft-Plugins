@@ -18,6 +18,8 @@ This is the authoritative guide for AI agents creating, testing, and packaging p
 | **Default License** | `MIT OR Apache-2.0` (both license texts live at the repo root). |
 | **Clean-Room Policy** | Write 100% original code and presets from public documentation and EffectCraft's open contracts. **Never** copy Adobe code, `.ffx` presets, icons, assets, or trademarked product/feature names (describe features in plain original words). |
 | **Target Platform** | Desktop & CLI (`effectcraft` / `effectcraft-cli` v0.27.x). The browser/WASM web build of EffectCraft does **not** load `.wasm` effect plug-ins or external helpers. |
+| **Plugin `README.md`** | **Mandatory for every plugin.** Always create a `README.md` inside `<type>/<slug>/README.md` describing what the plugin does, its features, installation steps, usage/controls, and requirements. |
+| **Root `README.md`** | **Mandatory on every new plugin.** Always keep the root `README.md` simple and update its **Plugins** table whenever a plugin is added, renamed, or removed — including its name (linked to `<type>/<slug>/README.md`), type, short description, and a hyperlink to its main file. |
 
 ---
 
@@ -38,6 +40,11 @@ Plugin **source code** lives in type-organized root folders; **final deliverable
 ├── presets/<slug>/          # Animation presets (<Display Name>.ecpreset + README.md)
 ├── bundles/<slug>/          # Multi-part bundle: effects/<crate>/ + panels/<Name>.jsx + README.md
 ├── apps/<slug>/             # Native desktop companion overlay apps + installers (e.g. Quick Launcher)
+│   ├── Cargo.toml           # Own [workspace], app binary + single-file installer binary
+│   ├── Cargo.lock
+│   ├── bridge/<Name> Bridge.jsx  # EffectCraft Startup TCP bridge script
+│   ├── README.md
+│   └── src/                 # App entry (main.rs) + installer entry (bin/setup.rs)
 ├── helpers/                 # Reserved for future API 2 native external effect helpers
 ├── templates/               # Copy-ready starter templates (used by tools/new-plugin.ps1)
 ├── tools/                   # Windows PowerShell 5.1+ scripts (scaffold, build, test, catalog-check, install)
@@ -46,7 +53,8 @@ Plugin **source code** lives in type-organized root folders; **final deliverable
     ├── panels/*.jsx
     ├── scripts/*.jsx
     ├── presets/*.ecpreset
-    └── bundles/<slug>/      # Flat folder of *.wasm + *.jsx ready for effect.plugins.install
+    ├── bundles/<slug>/      # Flat folder of *.wasm + *.jsx ready for effect.plugins.install
+    └── apps/<slug>/         # <slug>.exe, <Name>-Setup.exe, and <Name> Bridge.jsx
 ```
 
 **Never** combine all WASM effects into a root Cargo workspace: each effect crate MUST remain standalone with its own `[workspace]` and `Cargo.lock` so Plug-in Library reviewers can reproduce any single release from `https://github.com/Rik-rut/<repo>/tree/<tag>/effects/<slug>`.
@@ -63,6 +71,7 @@ Plugin **source code** lives in type-organized root folders; **final deliverable
 | One-shot command in `File ▸ Scripts`, or Startup/Shutdown automation | **Script** | `scripts/<slug>/` | `plugins/scripts/<Name>.jsx` |
 | Reusable recipe of built-in effects, keyframes, expressions, or text animators | **Animation Preset** | `presets/<slug>/` | `plugins/presets/<Name>.ecpreset` |
 | Custom `.wasm` effect(s) paired with a custom `.jsx` ScriptUI control panel | **Bundle** | `bundles/<slug>/` | `plugins/bundles/<slug>/` |
+| Cursor-positioned overlay, global hotkeys, keyboard-first popup, tray utility, or native OS integration beyond ScriptUI's limits | **Standalone Companion App** | `apps/<slug>/` | `plugins/apps/<slug>/<Name>-Setup.exe` |
 | Effect needing layer-input picker (`type: "layer"`), unbounded padding/bounds expansion, `point3`/`text`/`hidden` params, arbitrary-time frames, or native SIMD/GPU | **External Effect Helper** (API 2, future) | `helpers/<slug>/` | `effectcraft-helper-<name>.exe` |
 
 ---
@@ -244,14 +253,49 @@ Reference in local clone: `effectcraft/crates/engine/src/cmd/animation.rs` and `
 
 ---
 
-## 7. Bundles & Plug-in Library Release Checklist
+## 7. Standalone Desktop Companion Apps (`apps/<slug>/`)
 
-### 7.1 Bundles (`bundles/<slug>/`)
+Reference implementation in this repository: `apps/quick-launcher/`.
+
+### 7.1 When to Build a Standalone Companion App
+EffectCraft v0.27.x ScriptUI windows (`effectcraft/crates/ui-egui/src/panels/scriptui_view.rs`) always open centered, ignore `window.location`, lack `edittext.active` auto-focus, do not deliver arrow/`Enter`/`Esc` keyboard events, cannot dismiss on outside click, and cannot register global OS hotkeys. Choose a standalone companion app in `apps/<slug>/` whenever a plugin needs any of those capabilities or a single-file desktop installer.
+
+### 7.2 Structure & Two-Stage Build
+Each companion app is its own standalone Rust workspace (`[workspace]` in `apps/<slug>/Cargo.toml`) producing two Windows GUI binaries (`#![windows_subsystem = "windows"]`):
+1. **Main App (`src/main.rs` → `<slug>.exe`):** Lightweight native tray + overlay UI (`eframe`/`glow` + `tray-icon` + `windows-sys`).
+2. **Single-File Installer (`src/bin/setup.rs` → `<Name>-Setup.exe`):** Embeds the compiled `<slug>.exe` and `bridge/<Name> Bridge.jsx` via `include_bytes!`.
+   - `tools/build.ps1` compiles the app binary first, then compiles the installer so the embedded bytes are always fresh, and stages `<slug>.exe`, `<Name>-Setup.exe`, and `<Name> Bridge.jsx` into `plugins/apps/<slug>/`.
+   - The installer copies the app to `%LOCALAPPDATA%\Programs\EffectCraft <Name>\`, installs the bridge script to `%APPDATA%\EffectCraft\Scripts\Startup\`, optionally sets `scripting.allowScriptsWriteFiles: true` in `%APPDATA%\EffectCraft\prefs.json`, creates a Start Menu shortcut + optional `HKCU\...\Run` auto-start + Add/Remove Programs `Uninstall` entry, and supports `--silent` and `--uninstall` CLI flags.
+
+### 7.3 Dual-Bridge Connection to EffectCraft
+Support both connection channels so the app works whether EffectCraft was launched normally or with `--control`:
+1. **Official Control Channel (priority 1):** Reads `%APPDATA%\EffectCraft\control\<port>.token` (when `EFFECTCRAFT_CONTROL_PORT` or `--control <port>` is active).
+2. **Startup Script TCP Bridge (priority 2, zero-config default):** `bridge/<Name> Bridge.jsx` runs at EffectCraft startup, opens a localhost-only non-blocking TCP listener (`new Socket().listen(0, "UTF-8")`), stores `{ version, port, token }` in `app.settings` (`%APPDATA%\EffectCraft\script_settings.json`), and polls via `app.scheduleTask("__<prefix>Poll()", 50, true)`.
+   - Authenticate every request with the per-session random token.
+   - Wrap every project mutation inside the bridge in `app.beginUndoGroup(...)` / `try { ... } finally { app.endUndoGroup(); }`.
+
+### 7.4 Windows Overlay (`eframe` + Win32) Mandatory Patterns & Pitfalls
+1. **Single-Instance Guard:** Acquire a Win32 named mutex (`CreateMutexW` with `Local\EffectCraft<Name>SingleInstance`) at startup and exit silently if already running so duplicate instances never fight over global hotkeys.
+2. **EffectCraft-Scoped Hotkeys:** Check the foreground window's executable name (`effectcraft.exe`) and only register/fire hotkeys while EffectCraft is focused so global shortcuts (e.g., `Ctrl+Space`) never hijack other applications.
+3. **Suppress `eframe` 0.31 Startup Black Bar:** `eframe` 0.31 unconditionally calls `window.set_visible(true)` after frame 0 even with `.with_visible(false)`. Start the viewport off-screen (`[-32000.0, -32000.0]`) and enforce `SetWindowPos(..., SWP_HIDEWINDOW)` across startup frames until explicitly shown.
+4. **Wake Hidden Windows Directly from Win32:** Hiding a window with `SW_HIDE` stops `WM_PAINT`, so `ctx.request_repaint()` alone will not wake `eframe`. Inside the Win32 hotkey/tray handler, immediately position and wake the window with `AllowSetForegroundWindow` + `ShowWindow(SW_SHOW)` + `SetForegroundWindow` + `InvalidateRect`, and remember the previous EffectCraft `HWND` so focus returns cleanly when the overlay hides.
+5. **Flicker-Free Dynamic Card Without Black Boxes:**
+   - Do **not** resize the OpenGL/WGL window (`ViewportCommand::InnerSize`) on every keystroke — that triggers WGL/DWM flicker.
+   - Do **not** rely on `with_transparent(true)` on Windows `eframe`/`glow` — WGL renders transparent `[0, 0, 0, 0]` pixels as an opaque black rectangle.
+   - **Correct pattern:** Allocate one fixed-size opaque OpenGL canvas large enough for the maximum expanded overlay, and call Win32 `SetWindowRgn(hwnd, CreateRectRgn(0, 0, phys_w, phys_h), 1)` whenever the visible card bounds change so the OS hardware-clips the window cleanly with zero flicker and zero black background.
+6. **Reliable Auto-Hide (Focus Loss + Click Outside):** Track `had_focus` via `GetForegroundWindow()` before closing on focus loss (preventing premature dismissal on the first frame), combine with Win32 `GetAsyncKeyState` outside-click checks, and restore focus to EffectCraft on close.
+7. **Verification & Live Launch Note:** `.\tools\test.ps1 -Name <slug>` builds the app + installer, runs `cargo test`, and validates `bridge/*.jsx` through `effectcraft-cli script`. Note that running `<Name>-Setup.exe --silent` inside an agent shell updates installed files cleanly, but any tray process it spawns terminates when the tool shell exits — remind the user to launch the installed app from the Start Menu if they want it running persistently in the tray.
+
+---
+
+## 8. Bundles & Plug-in Library Release Checklist
+
+### 8.1 Bundles (`bundles/<slug>/`)
 - `tools/build.ps1` flattens all `.wasm` crates in `bundles/<slug>/effects/*` and `.jsx` panels in `bundles/<slug>/panels/*.jsx` directly into `plugins/bundles/<slug>/`.
 - EffectCraft's `effect.plugins.install {"folder": "<path>"}` (available in the desktop app or via `--bridge 9877`; headless `effectcraft-cli` has no `Session.config`) installs **only top-level** `.wasm` files (into `Plug-ins/`) and `.jsx` files (into `Scripts/ScriptUI Panels/`), skips hidden files and non-`.wasm`/`.jsx` files, refuses overwrites, and rolls back any `.wasm` that fails sandbox loading.
 - Headless verification (`tools/test.ps1`) tests bundles with `cargo test`, `catalog-check.ps1`, `effect.plugins.load {"folder": "..."}`, and `effectcraft-cli script` for each bundled `.jsx` panel.
 
-### 7.2 Publishing a WASM Effect to `storytold/effectcraft-plugins`
+### 8.2 Publishing a WASM Effect to `storytold/effectcraft-plugins`
 Before tagging a GitHub Release and submitting a PR to `storytold/effectcraft-plugins`:
 1. Pin an exact Rust version in `effects/<slug>/rust-toolchain.toml` (e.g. `channel = "1.98.1"`, `targets = ["wasm32-unknown-unknown"]`) and commit `Cargo.lock`.
 2. Build reproducibly: `cargo build --release --locked --target wasm32-unknown-unknown`.
@@ -266,8 +310,18 @@ Before tagging a GitHub Release and submitting a PR to `storytold/effectcraft-pl
 
 ---
 
-## 8. Workspace Commands & Verification Loop
+## 9. Documentation, Workspace Commands & Verification Loop
 
+### 9.1 Mandatory Documentation Checklist (Every New Plugin)
+Before marking any new plugin complete, you **MUST** verify both documentation files are in place:
+1. **Plugin `README.md`:** Create `<type>/<slug>/README.md` documenting what the plugin does, its key features, installation instructions, usage/controls/shortcuts, and requirements.
+2. **Root `README.md`:** Add a row to the **Plugins** table in the root `README.md` with:
+   - Plugin name hyperlinked to `<type>/<slug>/README.md`
+   - Extension type (e.g., `WASM Effect`, `ScriptUI Panel`, `Script`, `Animation Preset`, `Bundle`, `Companion App`)
+   - Short 1-sentence description
+   - Hyperlink to its **main file** (`src/lib.rs`, `src/main.rs`, `<Name>.jsx`, `<Name>.ecpreset`, etc.)
+
+### 9.2 Verification Commands
 Always run verification before claiming any plugin is complete:
 
 ```powershell
