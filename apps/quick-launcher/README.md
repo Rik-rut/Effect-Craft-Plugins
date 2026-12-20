@@ -27,7 +27,7 @@ A lightweight, native Rust Windows overlay launcher that runs silently alongside
 
 ## Install (End Users)
 
-1. Build or download **`plugins/apps/quick-launcher/QuickLauncher-Setup.exe`**.
+1. Download **[QuickLauncher-Setup.exe](https://github.com/Rik-rut/Effect-Craft-Plugins/releases/download/quick-launcher-v0.1.0/QuickLauncher-Setup.exe)** from [Releases](https://github.com/Rik-rut/Effect-Craft-Plugins/releases/tag/quick-launcher-v0.1.0) (or build locally into `plugins/apps/quick-launcher/QuickLauncher-Setup.exe`).
 2. Double-click **`QuickLauncher-Setup.exe`** and click **Install**.
    - Installs `effectcraft-helper-quick-launcher.exe` to `%APPDATA%\EffectCraft\helpers\`.
    - Installs `Quick Launcher Bridge.jsx` to `%APPDATA%\EffectCraft\Scripts\Startup\`.
