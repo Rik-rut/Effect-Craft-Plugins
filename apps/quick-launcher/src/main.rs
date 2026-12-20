@@ -16,13 +16,15 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use ui::{UiAction, UiViewState, desired_window_size, render_overlay};
 use win_hook::{
-    AppSignal, TriggerEvent, WorkArea, clamp_popup_pos, is_run_at_startup_enabled,
-    make_tray_icon_rgba, preset_to_u8, query_cursor_and_work_area, restore_foreground_window,
-    set_run_at_startup, spawn_hotkey_thread,
+    AppSignal, TriggerEvent, WorkArea, clamp_popup_pos, find_window_by_title, force_focus_overlay,
+    force_hide_window, is_run_at_startup_enabled, make_tray_icon_rgba, preset_to_u8,
+    query_cursor_and_work_area, restore_foreground_window, set_run_at_startup, spawn_hotkey_thread,
 };
+
+const WINDOW_TITLE: &str = "EffectCraft Quick Launcher";
 
 struct QuickLauncherApp {
     rx: Receiver<AppSignal>,
@@ -39,6 +41,8 @@ struct QuickLauncherApp {
     selection: EditorSelectionState,
 
     visible: bool,
+    startup_hide_frames: u8,
+    self_hwnd: isize,
     shown_at: Instant,
     focus_frames_left: u8,
     saved_ec_hwnd: isize,
@@ -107,6 +111,8 @@ impl QuickLauncherApp {
             catalog: Vec::new(),
             selection: EditorSelectionState::default(),
             visible: false,
+            startup_hide_frames: 6,
+            self_hwnd: 0,
             shown_at: Instant::now(),
             focus_frames_left: 0,
             saved_ec_hwnd: 0,
@@ -180,8 +186,13 @@ impl QuickLauncherApp {
         )));
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        if self.self_hwnd == 0 {
+            self.self_hwnd = find_window_by_title(WINDOW_TITLE);
+        }
+        force_focus_overlay(self.self_hwnd, ev.ec_hwnd);
 
         self.visible = true;
+        self.startup_hide_frames = 0;
         self.overlay_visible.store(true, Ordering::Relaxed);
         self.shown_at = Instant::now();
         self.focus_frames_left = 4;
@@ -197,6 +208,10 @@ impl QuickLauncherApp {
         self.query.clear();
         self.status_msg.clear();
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        if self.self_hwnd == 0 {
+            self.self_hwnd = find_window_by_title(WINDOW_TITLE);
+        }
+        force_hide_window(self.self_hwnd);
         if restore_focus && self.saved_ec_hwnd != 0 {
             restore_foreground_window(self.saved_ec_hwnd);
         }
@@ -340,6 +355,32 @@ impl QuickLauncherApp {
             }
         }
 
+        // Poll left-click on tray icon to toggle Quick Launcher cleanly
+        while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = ev
+            {
+                if self.visible {
+                    self.hide_overlay(ctx, true);
+                } else {
+                    let (cx, cy, area) = query_cursor_and_work_area();
+                    self.show_overlay(
+                        ctx,
+                        TriggerEvent {
+                            ec_hwnd: self.saved_ec_hwnd,
+                            cursor_x: cx,
+                            cursor_y: cy,
+                            work_area: area,
+                        },
+                        false,
+                    );
+                }
+            }
+        }
+
         // Poll tray context menu events
         while let Ok(ev) = MenuEvent::receiver().try_recv() {
             if ev.id == self.tray_show_id {
@@ -382,6 +423,18 @@ impl eframe::App for QuickLauncherApp {
         ctx.request_repaint_after(Duration::from_millis(if self.visible { 16 } else { 100 }));
 
         if !self.visible {
+            // eframe 0.31 calls window.set_visible(true) after painting the first frame even
+            // when ViewportBuilder::with_visible(false) is set. Actively enforce SW_HIDE during
+            // startup frames so the overlay never flashes or leaves a black bar on screen.
+            if self.startup_hide_frames > 0 {
+                self.startup_hide_frames -= 1;
+                if self.self_hwnd == 0 {
+                    self.self_hwnd = find_window_by_title(WINDOW_TITLE);
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                force_hide_window(self.self_hwnd);
+                ctx.request_repaint_after(Duration::from_millis(20));
+            }
             return;
         }
 
@@ -564,7 +617,8 @@ fn main() -> eframe::Result {
     let shutdown = Arc::new(AtomicBool::new(false));
 
     let viewport = egui::ViewportBuilder::default()
-        .with_title("EffectCraft Quick Launcher")
+        .with_title(WINDOW_TITLE)
+        .with_position([-32000.0, -32000.0])
         .with_inner_size([ui::COMPACT_WIDTH, ui::BAR_HEIGHT])
         .with_decorations(false)
         .with_always_on_top()
@@ -578,7 +632,7 @@ fn main() -> eframe::Result {
     };
 
     eframe::run_native(
-        "EffectCraft Quick Launcher",
+        WINDOW_TITLE,
         options,
         Box::new(move |cc| {
             Ok(Box::new(QuickLauncherApp::new(

@@ -157,6 +157,59 @@ pub fn restore_foreground_window(hwnd: isize) {
     }
 }
 
+/// Finds our own overlay window by its exact title and forces Win32 `SW_HIDE` or foreground focus.
+pub fn find_window_by_title(title: &str) -> isize {
+    use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
+    let wide: Vec<u16> = format!("{title}\0").encode_utf16().collect();
+    unsafe { FindWindowW(std::ptr::null(), wide.as_ptr()) as isize }
+}
+
+pub fn force_hide_window(hwnd: isize) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindow, SW_HIDE, ShowWindow};
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        let h = hwnd as HWND;
+        if IsWindow(h) != 0 {
+            ShowWindow(h, SW_HIDE);
+        }
+    }
+}
+
+pub fn force_focus_overlay(overlay_hwnd: isize, prev_fg_hwnd: isize) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, GetWindowThreadProcessId, IsWindow, SW_SHOW, SetForegroundWindow,
+        ShowWindow,
+    };
+
+    if overlay_hwnd == 0 {
+        return;
+    }
+    unsafe {
+        let h = overlay_hwnd as HWND;
+        if IsWindow(h) == 0 {
+            return;
+        }
+        ShowWindow(h, SW_SHOW);
+        let cur_tid = GetCurrentThreadId();
+        let fg_tid = if prev_fg_hwnd != 0 {
+            GetWindowThreadProcessId(prev_fg_hwnd as HWND, std::ptr::null_mut())
+        } else {
+            0
+        };
+        let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(fg_tid, cur_tid, 1) != 0;
+        let _ = BringWindowToTop(h);
+        let _ = SetForegroundWindow(h);
+        if attached {
+            let _ = AttachThreadInput(fg_tid, cur_tid, 0);
+        }
+    }
+}
+
 /// Spawns the background Win32 hotkey thread.
 /// Dynamically registers the hotkey ONLY while `effectcraft.exe` (or our overlay) is foreground
 /// so `Ctrl+Space` never steals shortcuts from other Windows applications.
