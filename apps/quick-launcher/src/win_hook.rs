@@ -217,22 +217,66 @@ pub fn force_hide_window(hwnd: isize) {
     }
 }
 
-/// Wakes a hidden `winit`/`eframe` window so Windows delivers `WM_PAINT` and `App::update()` runs.
-/// Because the window is parked at `(-32000, -32000)` until `update()` repositions it, waking it
-/// causes zero visible flash before the first real painted frame appears at the cursor.
+/// Wakes and activates a hidden `winit`/`eframe` window right inside `WM_HOTKEY` / tray click
+/// so Windows honors `SetForegroundWindow` immediately. Because the window is parked at
+/// `(-32000, -32000)` until `update()` snaps it to the cursor, this causes zero visible flash.
 pub fn wake_hidden_window(hwnd: isize) {
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindow, SW_SHOWNOACTIVATE, ShowWindow};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        AllowSetForegroundWindow, ASFW_ANY, BringWindowToTop, IsWindow, SW_SHOW,
+        SetForegroundWindow, ShowWindow,
+    };
     if hwnd == 0 {
         return;
     }
     unsafe {
         let h = hwnd as HWND;
         if IsWindow(h) != 0 {
-            ShowWindow(h, SW_SHOWNOACTIVATE);
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            ShowWindow(h, SW_SHOW);
+            let _ = BringWindowToTop(h);
+            let _ = SetForegroundWindow(h);
             InvalidateRect(h, std::ptr::null(), 0);
         }
+    }
+}
+
+/// Returns true if the overlay window is currently the OS foreground window.
+pub fn is_window_foreground(hwnd: isize) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    if hwnd == 0 {
+        return false;
+    }
+    unsafe { (GetForegroundWindow() as isize) == hwnd }
+}
+
+/// Returns true if the left or right mouse button is currently down while the cursor
+/// is outside `hwnd`'s screen rectangle (reliable click-outside-to-dismiss even if focus flickers).
+pub fn is_mouse_clicked_outside(hwnd: isize) -> bool {
+    use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect, IsWindow};
+
+    if hwnd == 0 {
+        return false;
+    }
+    unsafe {
+        let ldown = (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0;
+        let rdown = (GetAsyncKeyState(VK_RBUTTON as i32) as u16 & 0x8000) != 0;
+        if !ldown && !rdown {
+            return false;
+        }
+        let h = hwnd as HWND;
+        if IsWindow(h) == 0 {
+            return false;
+        }
+        let mut r: RECT = std::mem::zeroed();
+        let mut pt = POINT { x: 0, y: 0 };
+        if GetWindowRect(h, &mut r) == 0 || GetCursorPos(&mut pt) == 0 {
+            return false;
+        }
+        pt.x < r.left || pt.x > r.right || pt.y < r.top || pt.y > r.bottom
     }
 }
 

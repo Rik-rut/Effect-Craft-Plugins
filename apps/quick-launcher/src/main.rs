@@ -20,9 +20,9 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 use ui::{UiAction, UiViewState, desired_window_size, render_overlay};
 use win_hook::{
     AppSignal, TrayMenuIds, TriggerEvent, WorkArea, acquire_single_instance_lock, clamp_popup_pos,
-    find_window_by_title, force_hide_window, is_run_at_startup_enabled, make_tray_icon_rgba,
-    position_and_focus_overlay, preset_to_u8, query_cursor_and_work_area,
-    restore_foreground_window, set_run_at_startup, spawn_hotkey_thread,
+    find_window_by_title, force_hide_window, is_mouse_clicked_outside, is_run_at_startup_enabled,
+    is_window_foreground, make_tray_icon_rgba, position_and_focus_overlay, preset_to_u8,
+    query_cursor_and_work_area, restore_foreground_window, set_run_at_startup, spawn_hotkey_thread,
 };
 
 const WINDOW_TITLE: &str = "EffectCraft Quick Launcher";
@@ -40,6 +40,7 @@ struct QuickLauncherApp {
     selection: EditorSelectionState,
 
     visible: bool,
+    had_focus: bool,
     startup_hide_frames: u8,
     shown_at: Instant,
     focus_frames_left: u8,
@@ -121,6 +122,7 @@ impl QuickLauncherApp {
             catalog: Vec::new(),
             selection: EditorSelectionState::default(),
             visible: false,
+            had_focus: false,
             startup_hide_frames: 6,
             shown_at: Instant::now(),
             focus_frames_left: 0,
@@ -213,10 +215,11 @@ impl QuickLauncherApp {
         position_and_focus_overlay(hwnd, ev.ec_hwnd, phys_x, phys_y, phys_w, phys_h);
 
         self.visible = true;
+        self.had_focus = false;
         self.startup_hide_frames = 0;
         self.overlay_visible.store(true, Ordering::Relaxed);
         self.shown_at = Instant::now();
-        self.focus_frames_left = 4;
+        self.focus_frames_left = 6;
     }
 
     fn hide_overlay(&mut self, ctx: &egui::Context, restore_focus: bool) {
@@ -224,6 +227,7 @@ impl QuickLauncherApp {
             return;
         }
         self.visible = false;
+        self.had_focus = false;
         self.overlay_visible.store(false, Ordering::Relaxed);
         self.settings_open = false;
         self.query.clear();
@@ -418,14 +422,24 @@ impl eframe::App for QuickLauncherApp {
 
         ctx.request_repaint_after(Duration::from_millis(16));
 
-        // Click outside to auto-close (after short focus-handoff grace window).
-        let focused = ctx.input(|i| i.viewport().focused);
-        if !self.modal_dialog_open
-            && self.shown_at.elapsed() > Duration::from_millis(280)
-            && focused == Some(false)
-        {
-            self.hide_overlay(ctx, false);
-            return;
+        // Track real OS focus + reliable click-outside dismissal:
+        // Never auto-dismiss before we've actually gained focus (prevents flickering closed right
+        // after hotkey open), while still closing immediately if the user clicks outside our rect.
+        let hwnd = self.ensure_hwnd();
+        let os_focused = is_window_foreground(hwnd);
+        let egui_focused = ctx.input(|i| i.viewport().focused) == Some(true);
+        if os_focused || egui_focused {
+            self.had_focus = true;
+        }
+        if !self.modal_dialog_open && self.shown_at.elapsed() > Duration::from_millis(180) {
+            if is_mouse_clicked_outside(hwnd) {
+                self.hide_overlay(ctx, false);
+                return;
+            }
+            if self.had_focus && !os_focused && !egui_focused {
+                self.hide_overlay(ctx, false);
+                return;
+            }
         }
 
         let has_layer = self.selection.connected && self.selection.has_comp && self.selection.selected_layers > 0;
