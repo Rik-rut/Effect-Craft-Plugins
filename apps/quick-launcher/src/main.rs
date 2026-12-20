@@ -19,7 +19,7 @@ use tray_icon::menu::{Menu, MenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 use ui::{UiAction, UiViewState, desired_window_size, render_overlay};
 use win_hook::{
-    AppSignal, TrayMenuIds, TriggerEvent, WorkArea, acquire_single_instance_lock, clamp_popup_pos,
+    AppSignal, TrayMenuIds, TriggerEvent, acquire_single_instance_lock, clamp_popup_pos,
     find_window_by_title, force_hide_window, is_mouse_clicked_outside, is_run_at_startup_enabled,
     is_window_foreground, make_tray_icon_rgba, position_and_focus_overlay, preset_to_u8,
     query_cursor_and_work_area, restore_foreground_window, set_run_at_startup, spawn_hotkey_thread,
@@ -53,9 +53,7 @@ struct QuickLauncherApp {
     alias_draft: String,
     status_msg: String,
     run_at_startup: bool,
-    last_size: egui::Vec2,
-    anchor_cursor: (i32, i32),
-    anchor_area: WorkArea,
+    last_card_size: egui::Vec2,
 }
 
 impl QuickLauncherApp {
@@ -134,9 +132,7 @@ impl QuickLauncherApp {
             alias_draft: String::new(),
             status_msg: String::new(),
             run_at_startup: is_run_at_startup_enabled(),
-            last_size: egui::Vec2::new(ui::COMPACT_WIDTH, ui::BAR_HEIGHT),
-            anchor_cursor: (400, 300),
-            anchor_area: WorkArea { left: 0, top: 0, right: 1920, bottom: 1040 },
+            last_card_size: egui::Vec2::new(ui::COMPACT_WIDTH, ui::BAR_HEIGHT),
         };
         app.refresh_catalog();
         app
@@ -169,8 +165,6 @@ impl QuickLauncherApp {
 
     fn show_overlay(&mut self, ctx: &egui::Context, ev: TriggerEvent, open_settings: bool) {
         self.saved_ec_hwnd = ev.ec_hwnd;
-        self.anchor_cursor = (ev.cursor_x, ev.cursor_y);
-        self.anchor_area = ev.work_area;
         self.query.clear();
         self.selected_idx = 0;
         self.alias_draft.clear();
@@ -183,7 +177,7 @@ impl QuickLauncherApp {
         }
 
         let has_layer = self.selection.connected && self.selection.has_comp && self.selection.selected_layers > 0;
-        let size = desired_window_size(
+        self.last_card_size = desired_window_size(
             has_layer,
             self.selection.connected,
             true,
@@ -191,11 +185,11 @@ impl QuickLauncherApp {
             self.settings_open,
             false,
         );
-        self.last_size = size;
 
         let ppp = ctx.pixels_per_point().max(1.0);
-        let phys_w = (size.x * ppp).round() as i32;
-        let phys_h = (size.y * ppp).round() as i32;
+        let canvas = egui::Vec2::new(ui::CANVAS_WIDTH, ui::CANVAS_HEIGHT);
+        let phys_w = (canvas.x * ppp).round() as i32;
+        let phys_h = (canvas.y * ppp).round() as i32;
         let (phys_x, phys_y) = clamp_popup_pos(
             ev.cursor_x,
             ev.cursor_y,
@@ -205,7 +199,6 @@ impl QuickLauncherApp {
         );
 
         let hwnd = self.ensure_hwnd();
-        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
         ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
             phys_x as f32 / ppp,
             phys_y as f32 / ppp,
@@ -402,6 +395,10 @@ impl QuickLauncherApp {
 }
 
 impl eframe::App for QuickLauncherApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0, 0.0, 0.0, 0.0]
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let _ = self.ensure_hwnd();
         self.poll_signals(ctx);
@@ -432,7 +429,10 @@ impl eframe::App for QuickLauncherApp {
             self.had_focus = true;
         }
         if !self.modal_dialog_open && self.shown_at.elapsed() > Duration::from_millis(180) {
-            if is_mouse_clicked_outside(hwnd) {
+            let ppp = ctx.pixels_per_point().max(1.0);
+            let cw = (self.last_card_size.x * ppp).round() as i32;
+            let ch = (self.last_card_size.y * ppp).round() as i32;
+            if is_mouse_clicked_outside(hwnd, cw, ch) {
                 self.hide_overlay(ctx, false);
                 return;
             }
@@ -453,32 +453,6 @@ impl eframe::App for QuickLauncherApp {
             self.selected_idx = matches.len() - 1;
         }
 
-        // Dynamically fit window height to collapsed/expanded state.
-        let want_size = desired_window_size(
-            has_layer,
-            self.selection.connected,
-            self.query.trim().is_empty(),
-            matches.len(),
-            self.settings_open,
-            !self.status_msg.is_empty(),
-        );
-        if (want_size - self.last_size).length() > 0.5 {
-            self.last_size = want_size;
-            let ppp = ctx.pixels_per_point().max(1.0);
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(want_size));
-            let (px, py) = clamp_popup_pos(
-                self.anchor_cursor.0,
-                self.anchor_cursor.1,
-                (want_size.x * ppp).round() as i32,
-                (want_size.y * ppp).round() as i32,
-                self.anchor_area,
-            );
-            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
-                px as f32 / ppp,
-                py as f32 / ppp,
-            )));
-        }
-
         let req_focus = self.focus_frames_left > 0;
         if self.focus_frames_left > 0 {
             self.focus_frames_left -= 1;
@@ -496,7 +470,8 @@ impl eframe::App for QuickLauncherApp {
             request_search_focus: req_focus,
             run_at_startup: self.run_at_startup,
         };
-        let actions = render_overlay(ctx, &mut view);
+        let (actions, card_size) = render_overlay(ctx, &mut view);
+        self.last_card_size = card_size;
         let chosen_item = matches.get(self.selected_idx).cloned().cloned();
         let all_matched: Vec<CatalogItem> = matches.into_iter().cloned().collect();
 
@@ -617,8 +592,9 @@ fn main() -> eframe::Result {
     let viewport = egui::ViewportBuilder::default()
         .with_title(WINDOW_TITLE)
         .with_position([-32000.0, -32000.0])
-        .with_inner_size([ui::COMPACT_WIDTH, ui::BAR_HEIGHT])
+        .with_inner_size([ui::CANVAS_WIDTH, ui::CANVAS_HEIGHT])
         .with_decorations(false)
+        .with_transparent(true)
         .with_always_on_top()
         .with_taskbar(false)
         .with_resizable(false)

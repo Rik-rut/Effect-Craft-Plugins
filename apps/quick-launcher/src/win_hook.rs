@@ -252,8 +252,8 @@ pub fn is_window_foreground(hwnd: isize) -> bool {
 }
 
 /// Returns true if the left or right mouse button is currently down while the cursor
-/// is outside `hwnd`'s screen rectangle (reliable click-outside-to-dismiss even if focus flickers).
-pub fn is_mouse_clicked_outside(hwnd: isize) -> bool {
+/// is outside the visible card area `(card_phys_w x card_phys_h)` anchored at `hwnd`'s top-left.
+pub fn is_mouse_clicked_outside(hwnd: isize, card_phys_w: i32, card_phys_h: i32) -> bool {
     use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect, IsWindow};
@@ -276,7 +276,9 @@ pub fn is_mouse_clicked_outside(hwnd: isize) -> bool {
         if GetWindowRect(h, &mut r) == 0 || GetCursorPos(&mut pt) == 0 {
             return false;
         }
-        pt.x < r.left || pt.x > r.right || pt.y < r.top || pt.y > r.bottom
+        let right = r.left + card_phys_w.max(100);
+        let bottom = r.top + card_phys_h.max(36);
+        pt.x < r.left || pt.x > right || pt.y < r.top || pt.y > bottom
     }
 }
 

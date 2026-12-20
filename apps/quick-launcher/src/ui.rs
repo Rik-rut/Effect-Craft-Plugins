@@ -6,6 +6,8 @@ use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sens
 pub const BAR_HEIGHT: f32 = 42.0;
 pub const COMPACT_WIDTH: f32 = 424.0;
 pub const WARNING_WIDTH: f32 = 228.0;
+pub const CANVAS_WIDTH: f32 = 424.0;
+pub const CANVAS_HEIGHT: f32 = 420.0;
 pub const MAX_VISIBLE_ROWS: usize = 8;
 pub const ROW_HEIGHT: f32 = 28.0;
 
@@ -89,7 +91,7 @@ pub fn desired_window_size(
     Vec2::new(COMPACT_WIDTH, h)
 }
 
-pub fn render_overlay(ctx: &egui::Context, view: &mut UiViewState<'_>) -> Vec<UiAction> {
+pub fn render_overlay(ctx: &egui::Context, view: &mut UiViewState<'_>) -> (Vec<UiAction>, Vec2) {
     let mut actions = Vec::new();
     let has_layer = view.selection.connected && view.selection.has_comp && view.selection.selected_layers > 0;
     let query_non_empty = !view.query.trim().is_empty();
@@ -122,18 +124,38 @@ pub fn render_overlay(ctx: &egui::Context, view: &mut UiViewState<'_>) -> Vec<Ui
         actions.push(UiAction::Close);
     }
 
-    let frame = egui::Frame::NONE
-        .fill(BG_BAR)
-        .stroke(Stroke::new(1.0_f32, BORDER_COL))
-        .corner_radius(CornerRadius::ZERO)
-        .inner_margin(egui::Margin::ZERO);
+    let card_size = desired_window_size(
+        has_layer,
+        view.selection.connected,
+        !query_non_empty,
+        view.matches.len(),
+        view.settings_open,
+        !view.status_msg.is_empty(),
+    );
+    let card_w = card_size.x;
+    let mut actual_card_h = card_size.y;
 
-    egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
-        ui.spacing_mut().item_spacing = Vec2::ZERO;
+    // Transparent full canvas so the OS/OpenGL window NEVER resizes while typing (zero flicker!).
+    egui::CentralPanel::default()
+        .frame(egui::Frame::NONE.fill(Color32::TRANSPARENT))
+        .show(ctx, |ui| {
+            let card_frame = egui::Frame::NONE
+                .fill(BG_BAR)
+                .stroke(Stroke::new(1.0_f32, BORDER_COL))
+                .corner_radius(CornerRadius::ZERO)
+                .inner_margin(egui::Margin::ZERO);
 
-        // ------------------------------------------------------------------ Top Bar
-        let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), BAR_HEIGHT), Sense::hover());
-        ui.painter().rect_filled(bar_rect, 0.0, BG_BAR);
+            let card_resp = ui
+                .allocate_ui(Vec2::new(card_w, ui.available_height()), |ui| {
+                    ui.set_min_width(card_w);
+                    ui.set_max_width(card_w);
+                    card_frame.show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = Vec2::ZERO;
+                        ui.set_width(card_w - 2.0);
+
+                        // ------------------------------------------------------------------ Top Bar
+                        let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(card_w - 2.0, BAR_HEIGHT), Sense::hover());
+                        ui.painter().rect_filled(bar_rect, 0.0, BG_BAR);
 
         let icon_w = 34.0;
         let accent_w = 40.0;
@@ -484,7 +506,7 @@ pub fn render_overlay(ctx: &egui::Context, view: &mut UiViewState<'_>) -> Vec<Ui
 
         // ------------------------------------------------------------------ Status strip (errors / notices)
         if !view.status_msg.is_empty() {
-            let (sr, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::hover());
+            let (sr, _) = ui.allocate_exact_size(Vec2::new(card_w - 2.0, 26.0), Sense::hover());
             ui.painter().rect_filled(sr, 0.0, Color32::from_rgb(38, 40, 46));
             ui.painter().text(
                 Pos2::new(sr.min.x + 10.0, sr.center().y),
@@ -494,9 +516,12 @@ pub fn render_overlay(ctx: &egui::Context, view: &mut UiViewState<'_>) -> Vec<Ui
                 Color32::from_rgb(230, 232, 238),
             );
         }
-    });
+                    });
+                });
+            actual_card_h = card_resp.response.rect.height();
+        });
 
-    actions
+    (actions, Vec2::new(card_w, actual_card_h))
 }
 
 fn icon_button(
