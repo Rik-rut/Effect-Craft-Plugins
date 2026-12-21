@@ -1,5 +1,6 @@
 # Local EffectCraft reference checkout (read-only reference, never part of this repo)
 /effectcraft/
+reference/
 
 # Rust build outputs
 **/target/
