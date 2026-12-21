@@ -2,6 +2,9 @@
 /effectcraft/
 reference/
 
+# Local planning specs and design docs
+/docs/
+
 # Rust build outputs
 **/target/
 
